@@ -9,4 +9,5 @@ brick-core = { path = "../brick-core" }
 brick-pack = { path = "../brick-pack" }
 anyhow.workspace = true
 glam.workspace = true
+serde_json.workspace = true
 zip.workspace = true

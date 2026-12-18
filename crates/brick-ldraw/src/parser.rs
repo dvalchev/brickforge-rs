@@ -182,22 +182,33 @@ pub fn classify_primitive_zone(subfile: &str, parent_zone: FitZone) -> FitZone {
         .unwrap_or(subfile)
         .to_lowercase();
 
-    if name.starts_with("stud") && !name.starts_with("stug") {
-        return FitZone::Stud;
-    }
-    if name.starts_with("stug") || name.contains("tube") {
+    if name.starts_with("stug")
+        || name.starts_with("stud3")
+        || name.starts_with("stud4")
+        || name.contains("tube")
+    {
         return FitZone::UndersideTube;
     }
-    if name.contains("axlehol") || name.contains("axleh") {
+    if name.starts_with("stud") {
+        return FitZone::Stud;
+    }
+    if name.contains("axlehol")
+        || name.contains("axleh")
+        || (name.contains("axl") && name.contains("hol"))
+    {
         return FitZone::TechnicAxleHole;
     }
     if name.starts_with("axle") || name.contains("axle") {
         return FitZone::TechnicAxle;
     }
-    if name.contains("peghole") || name.contains("connhole") || name.contains("pinhole") {
+    if name.contains("peghole") || name.contains("connhol") || name.contains("pinhole") {
         return FitZone::TechnicPinHole;
     }
-    if name.starts_with("pegs") || name.contains("connect") || name.contains("pin") {
+    if name.starts_with("pegs")
+        || name.starts_with("confric")
+        || name.contains("connect")
+        || name.contains("pin")
+    {
         return FitZone::TechnicPin;
     }
     if name.starts_with("bar") {

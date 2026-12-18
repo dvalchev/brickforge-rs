@@ -12,6 +12,74 @@ pub struct CatalogStats {
     pub inventory_rows: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetSortOrder {
+    NewestFirst,
+    MostPieces,
+    FewestPieces,
+    NameAsc,
+    SetNumAsc,
+}
+
+impl SetSortOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewestFirst => "Newest first",
+            Self::MostPieces => "Most pieces",
+            Self::FewestPieces => "Fewest pieces",
+            Self::NameAsc => "Name (A–Z)",
+            Self::SetNumAsc => "Set #",
+        }
+    }
+
+    pub const ALL: [Self; 5] = [
+        Self::NewestFirst,
+        Self::MostPieces,
+        Self::FewestPieces,
+        Self::NameAsc,
+        Self::SetNumAsc,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetSizeFilter {
+    All,
+    Small,
+    Medium,
+    Large,
+    Giant,
+}
+
+impl SetSizeFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All sizes",
+            Self::Small => "Small (<250 pcs)",
+            Self::Medium => "Medium (250–999)",
+            Self::Large => "Large (1000–2999)",
+            Self::Giant => "Giant (3000+ pcs)",
+        }
+    }
+
+    pub fn bounds(self) -> (Option<i32>, Option<i32>) {
+        match self {
+            Self::All => (None, None),
+            Self::Small => (Some(1), Some(249)),
+            Self::Medium => (Some(250), Some(999)),
+            Self::Large => (Some(1000), Some(2999)),
+            Self::Giant => (Some(3000), None),
+        }
+    }
+
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Small,
+        Self::Medium,
+        Self::Large,
+        Self::Giant,
+    ];
+}
+
 pub struct CatalogDb {
     pub(crate) conn: Connection,
 }
@@ -265,6 +333,121 @@ impl CatalogDb {
             map_set_row,
         )?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Returns all distinct release years present in the local sets database (newest first).
+    pub fn list_set_years(&self) -> Result<Vec<i32>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT year FROM sets WHERE num_parts > 0 AND year > 0 ORDER BY year DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i32>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Paginated, filterable, sortable browse across all sets in the local SQLite database.
+    /// Returns `(page_sets, total_matching_count)` so the UI can page through the full catalog.
+    pub fn browse_sets(
+        &self,
+        query: &str,
+        year: Option<i32>,
+        size_filter: SetSizeFilter,
+        sort: SetSortOrder,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<SetSummary>, usize)> {
+        let q = query.trim();
+        let (min_parts, max_parts) = size_filter.bounds();
+        let min_p = min_parts.unwrap_or(1);
+        let max_p = max_parts.unwrap_or(i32::MAX);
+        let year_val = year.unwrap_or(-1);
+
+        let order_clause = match sort {
+            SetSortOrder::NewestFirst => "s.year DESC, s.num_parts DESC, s.set_num ASC",
+            SetSortOrder::MostPieces => "s.num_parts DESC, s.year DESC, s.set_num ASC",
+            SetSortOrder::FewestPieces => "s.num_parts ASC, s.year DESC, s.set_num ASC",
+            SetSortOrder::NameAsc => "LOWER(s.name) ASC, s.year DESC",
+            SetSortOrder::SetNumAsc => "s.set_num ASC",
+        };
+
+        if q.is_empty() {
+            let total: i64 = self.conn.query_row(
+                "
+                SELECT COUNT(*)
+                FROM sets s
+                WHERE s.num_parts >= ?1 AND s.num_parts <= ?2
+                  AND (?3 < 0 OR s.year = ?3)
+                ",
+                params![min_p, max_p, year_val],
+                |r| r.get(0),
+            )?;
+
+            let sql = format!(
+                "
+                SELECT s.set_num, s.name, s.year, s.theme_id, s.num_parts, s.img_url
+                FROM sets s
+                WHERE s.num_parts >= ?1 AND s.num_parts <= ?2
+                  AND (?3 < 0 OR s.year = ?3)
+                ORDER BY {order_clause}
+                LIMIT ?4 OFFSET ?5
+                "
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![min_p, max_p, year_val, limit as i64, offset as i64],
+                map_set_row,
+            )?;
+            let items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            return Ok((items, total as usize));
+        }
+
+        let like = format!("%{}%", q);
+        let fts_query = build_fts_query(q);
+        let prefix = format!("{}%", q);
+
+        let total: i64 = self.conn.query_row(
+            "
+            SELECT COUNT(*)
+            FROM sets s
+            WHERE (s.set_num LIKE ?1 OR s.rowid IN (SELECT rowid FROM sets_fts WHERE sets_fts MATCH ?2))
+              AND s.num_parts >= ?3 AND s.num_parts <= ?4
+              AND (?5 < 0 OR s.year = ?5)
+            ",
+            params![like, fts_query, min_p, max_p, year_val],
+            |r| r.get(0),
+        )?;
+
+        let sql = format!(
+            "
+            SELECT s.set_num, s.name, s.year, s.theme_id, s.num_parts, s.img_url
+            FROM sets s
+            WHERE (s.set_num LIKE ?1 OR s.rowid IN (SELECT rowid FROM sets_fts WHERE sets_fts MATCH ?2))
+              AND s.num_parts >= ?3 AND s.num_parts <= ?4
+              AND (?5 < 0 OR s.year = ?5)
+            ORDER BY
+                CASE WHEN LOWER(s.set_num) = LOWER(?6) THEN 0
+                     WHEN LOWER(s.set_num) LIKE LOWER(?7) THEN 1
+                     ELSE 2 END,
+                {order_clause}
+            LIMIT ?8 OFFSET ?9
+            "
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                like,
+                fts_query,
+                min_p,
+                max_p,
+                year_val,
+                q,
+                prefix,
+                limit as i64,
+                offset as i64
+            ],
+            map_set_row,
+        )?;
+        let items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((items, total as usize))
     }
 
     /// Searches parts by part number, LDraw ID, or name using FTS5 + prefix matching.

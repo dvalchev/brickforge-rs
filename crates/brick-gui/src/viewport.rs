@@ -344,7 +344,7 @@ pub fn draw_plate_layout(
             painter.text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("T{}", inst.extruder),
+                format!("T{}", inst.toolhead),
                 egui::FontId::proportional(10.0),
                 text_c,
             );

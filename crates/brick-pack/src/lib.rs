@@ -15,6 +15,8 @@ pub struct PackablePart {
     pub color: BrickColor,
     pub quantity: u32,
     pub mesh: TaggedMesh,
+    pub enable_support: bool,
+    pub object_name: Option<String>,
 }
 
 /// One physical instance placed on a build plate.
@@ -25,8 +27,10 @@ pub struct PlacedInstance {
     pub part_num: String,
     pub part_name: String,
     pub color: BrickColor,
-    /// 1-indexed extruder / Snapmaker U1 toolhead (`1..=4`).
+    /// 1-indexed project filament slot (`1..=64`) matching `PackedProject::filaments`.
     pub extruder: usize,
+    /// 1-indexed local Snapmaker U1 toolhead slot on this plate (`1..=4`).
+    pub toolhead: usize,
     /// Center X position on the build plate (mm).
     pub x_mm: f32,
     /// Center Y position on the build plate (mm).
@@ -40,8 +44,10 @@ pub struct PlacedInstance {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolheadSlot {
-    /// 1-indexed extruder (`1..=4`).
+    /// 1-indexed project filament slot (`1..=64`).
     pub extruder: usize,
+    /// 1-indexed local Snapmaker U1 toolhead slot on this plate (`1..=4`).
+    pub toolhead: usize,
     pub color: BrickColor,
     pub part_count: usize,
 }
@@ -63,6 +69,10 @@ pub struct PackedProject {
     pub mode: ColorPackingMode,
     /// Unique meshes referenced by `PlacedInstance::mesh_index`.
     pub meshes: Vec<(String, BrickColor, TaggedMesh)>,
+    /// Per-mesh support flag (indexed by `mesh_index`).
+    pub mesh_enable_support: Vec<bool>,
+    /// Project-wide 1-indexed filament palette (up to 64 slots) for Snapmaker Orca.
+    pub filaments: Vec<BrickColor>,
     pub plates: Vec<BuildPlate>,
     pub total_parts: usize,
     pub unique_colors: usize,
@@ -78,6 +88,8 @@ pub fn pack_project(
     mode: ColorPackingMode,
 ) -> PackedProject {
     let mut meshes: Vec<(String, BrickColor, TaggedMesh)> = Vec::new();
+    let mut mesh_enable_support: Vec<bool> = Vec::new();
+    let mut mesh_part_meta: Vec<(String, String)> = Vec::new();
     let mut color_buckets: HashMap<i32, (BrickColor, Vec<(usize, u32, f32, f32, f32, f32)>)> =
         HashMap::new();
 
@@ -88,11 +100,13 @@ pub fn pack_project(
         let mesh_idx = meshes.len();
         let dims = p.mesh.dimensions();
         let vol = p.mesh.volume_mm3().max(dims.x * dims.y * dims.z * 0.25);
-        meshes.push((
-            format!("{}_{}", p.part_num, sanitize_name(&p.color.name)),
-            p.color.clone(),
-            p.mesh.clone(),
-        ));
+        let obj_name = p
+            .object_name
+            .clone()
+            .unwrap_or_else(|| format!("{}_{}", p.part_num, sanitize_name(&p.color.name)));
+        meshes.push((obj_name, p.color.clone(), p.mesh.clone()));
+        mesh_enable_support.push(p.enable_support);
+        mesh_part_meta.push((p.part_num.clone(), p.part_name.clone()));
 
         let entry = color_buckets
             .entry(p.color.id)
@@ -115,6 +129,19 @@ pub fn pack_project(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    const MAX_PROJECT_FILAMENTS: usize = 64;
+    let filaments: Vec<BrickColor> = match mode {
+        ColorPackingMode::CombinedSingleExtruder => sorted_colors
+            .first()
+            .map(|(c, _)| vec![c.clone()])
+            .unwrap_or_default(),
+        ColorPackingMode::MultiToolhead | ColorPackingMode::SingleColorPerPlate => sorted_colors
+            .iter()
+            .take(MAX_PROJECT_FILAMENTS)
+            .map(|(c, _)| c.clone())
+            .collect(),
+    };
+
     // Group colors according to ColorPackingMode
     let group_size = match mode {
         ColorPackingMode::MultiToolhead => printer.toolhead_count.max(1),
@@ -125,23 +152,30 @@ pub fn pack_project(
     let mut plates: Vec<BuildPlate> = Vec::new();
     let mut next_plate_idx = 1usize;
 
-    for chunk in sorted_colors.chunks(group_size) {
-        // Assign each color in this chunk to a toolhead 1..=toolhead_count
+    for (chunk_idx, chunk) in sorted_colors.chunks(group_size).enumerate() {
+        // Assign each color a project-wide filament ID (1..=64) and a local plate toolhead (1..=4)
         let mut items_to_pack: Vec<PendingItem> = Vec::new();
         for (slot_i, (color, part_list)) in chunk.iter().enumerate() {
-            let extruder = match mode {
-                ColorPackingMode::CombinedSingleExtruder => 1,
-                _ => (slot_i % printer.toolhead_count.max(1)) + 1,
+            let (extruder, toolhead) = match mode {
+                ColorPackingMode::CombinedSingleExtruder => (1, 1),
+                _ => {
+                    let global_color_idx = chunk_idx * group_size + slot_i;
+                    (
+                        (global_color_idx % MAX_PROJECT_FILAMENTS) + 1,
+                        (slot_i % printer.toolhead_count.max(1)) + 1,
+                    )
+                }
             };
             for &(mesh_idx, qty, w, d, h, vol) in part_list {
-                let part_meta = &parts[mesh_idx];
+                let (part_num, part_name) = &mesh_part_meta[mesh_idx];
                 for _ in 0..qty {
                     items_to_pack.push(PendingItem {
                         mesh_index: mesh_idx,
-                        part_num: part_meta.part_num.clone(),
-                        part_name: part_meta.part_name.clone(),
+                        part_num: part_num.clone(),
+                        part_name: part_name.clone(),
                         color: color.clone(),
                         extruder,
+                        toolhead,
                         w,
                         d,
                         h,
@@ -177,6 +211,8 @@ pub fn pack_project(
         printer: printer.clone(),
         mode,
         meshes,
+        mesh_enable_support,
+        filaments,
         plates,
         total_parts,
         unique_colors,
@@ -191,6 +227,7 @@ struct PendingItem {
     part_name: String,
     color: BrickColor,
     extruder: usize,
+    toolhead: usize,
     w: f32,
     d: f32,
     h: f32,
@@ -281,26 +318,27 @@ fn pack_items_onto_plates(
                           vol_mm3: f32,
                           printer: &PrinterProfile|
      -> BuildPlate {
-        let mut slot_map: HashMap<usize, (BrickColor, usize)> = HashMap::new();
+        let mut slot_map: HashMap<usize, (BrickColor, usize, usize)> = HashMap::new();
         for inst in &instances {
             slot_map
-                .entry(inst.extruder)
-                .and_modify(|e| e.1 += 1)
-                .or_insert_with(|| (inst.color.clone(), 1));
+                .entry(inst.toolhead)
+                .and_modify(|e| e.2 += 1)
+                .or_insert_with(|| (inst.color.clone(), inst.extruder, 1));
         }
         let mut toolheads: Vec<ToolheadSlot> = slot_map
             .into_iter()
-            .map(|(extruder, (color, part_count))| ToolheadSlot {
+            .map(|(toolhead, (color, extruder, part_count))| ToolheadSlot {
                 extruder,
+                toolhead,
                 color,
                 part_count,
             })
             .collect();
-        toolheads.sort_by_key(|t| t.extruder);
+        toolheads.sort_by_key(|t| t.toolhead);
 
         let color_names: Vec<String> = toolheads
             .iter()
-            .map(|t| format!("T{}:{}", t.extruder, t.color.name))
+            .map(|t| format!("T{}:{}", t.toolhead, t.color.name))
             .collect();
         let name = format!("Plate {} ({})", plate_idx, color_names.join(", "));
 
@@ -361,6 +399,7 @@ fn pack_items_onto_plates(
             part_name: item.part_name.clone(),
             color: item.color.clone(),
             extruder: item.extruder,
+            toolhead: item.toolhead,
             x_mm: cx,
             y_mm: cy,
             rotated_90: rot,
@@ -429,6 +468,8 @@ mod tests {
                 },
                 quantity: 10,
                 mesh: unit_brick_mesh(32.0, 16.0, 11.3),
+                enable_support: false,
+                object_name: None,
             })
             .collect();
 
@@ -440,10 +481,13 @@ mod tests {
         );
 
         assert_eq!(project.total_parts, 50);
+        assert_eq!(project.filaments.len(), 5);
         // 5 colors -> first 4 colors fit on Plate 1 (40 parts), 5th color on Plate 2 (10 parts)
         assert_eq!(project.plates.len(), 2);
         assert_eq!(project.plates[0].toolheads.len(), 4);
         assert_eq!(project.plates[1].toolheads.len(), 1);
+        assert_eq!(project.plates[1].toolheads[0].toolhead, 1);
+        assert_eq!(project.plates[1].toolheads[0].extruder, 5);
 
         // Verify all parts stay strictly inside 270x270mm bed
         for plate in &project.plates {
@@ -458,7 +502,8 @@ mod tests {
                     inst.y_mm + inst.footprint_y_mm * 0.5
                         <= printer.bed_origin_y_mm + printer.bed_depth_mm
                 );
-                assert!((1..=4).contains(&inst.extruder));
+                assert!((1..=4).contains(&inst.toolhead));
+                assert!((1..=5).contains(&inst.extruder));
             }
         }
     }

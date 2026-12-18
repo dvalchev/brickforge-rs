@@ -491,6 +491,7 @@ dependencies = [
  "brick-core",
  "brick-pack",
  "glam",
+ "serde_json",
  "zip",
 ]
 

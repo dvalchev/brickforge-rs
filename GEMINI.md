@@ -42,11 +42,19 @@ brickforge-rs/
    over 16-sided `p/` and skip `p/8/` (redirecting explicit `8/` refs to `48/`) so studs
    and curved parts render and print smoothly.
 2. **Snapmaker Orca `.3mf` Compatibility**:
-   - Include `<metadata name="BambuStudio:3mfVersion">1</metadata>` in `3D/3dmodel.model`.
-   - Lay out multi-plate coordinates on Orca's 4-column grid (`col = p % 4`, `row = p / 4`,
-     stride `1.2 × bed_size`, `+X` across columns, `-Y` down rows) with `8.0 mm` bed margin.
-   - Omit `Metadata/project_settings.config` so Snapmaker Orca preserves the user's real
-     `Snapmaker U1 (0.4 nozzle)` machine & filament presets without `G92 E0` errors.
+   - Include `<metadata name="Application">BambuStudio-02.08.01.55</metadata>`,
+     `<metadata name="OrcaSlicer">2.3.5</metadata>`, and
+     `<metadata name="BambuStudio:3mfVersion">1</metadata>` in `3D/3dmodel.model`.
+   - Lay out multi-plate coordinates using Orca's `compute_colum_count(plate_count)`
+     (`sqrt(n)` rounded up when `sqrt(n) > round(sqrt(n))`), stride `1.2 × bed_size`
+     (`+X` across columns, `-Y` down rows) with `8.0 mm` bed margin.
+   - Emit `Metadata/project_settings.config` referencing Snapmaker Orca's real system
+     `Snapmaker U1 (0.4 nozzle)` / `(0.2 nozzle)` presets with empty
+     `different_settings_to_system` (`["" ; N+2]`) and `inherits_group` (`["" ; N+2]`),
+     plus `filament_colour` / `filament_multi_colors` / `filament_diameter` for all
+     unique project colors (up to 64) so Snapmaker Orca sets `is_project_file = true`,
+     aligns all plates, updates filament colors, and preserves the real U1 presets without
+     `G92 E0` errors.
 3. **Fit Compensation**: Use exact miter-angle plane offsetting (`brick-fit/src/offset.rs`)
    for 90° brick corners and restrict stud/wall/pin offsets to horizontal XY so brick
    heights remain exact.

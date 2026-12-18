@@ -50,10 +50,12 @@ impl CalibrationWizard {
                 ui.separator();
 
                 if self.step == 1 {
-                    ui.heading("Step 1 — Print the Numbered 5-Step Calibration Plate");
+                    ui.heading("Step 1 — Print the Numbered 20-Piece Calibration Plate");
                     ui.add_space(4.0);
                     ui.label(
-                        "Exports 5 numbered test coupons stepping in 0.050 mm increments around your active profile:\n\
+                        "Exports 20 numbered test coupons (5 each of 3020 2×4 plates, 32123 axle-hole bushes, \
+                         18654 pin-hole connectors, and 43093 axle-pins) with raised 1–5 number tags, stepping in \
+                         0.050 mm increments around your active profile:\n\
                          • 1 = Loosest (-0.100 mm)   • 2 = Looser (-0.050 mm)   • 3 = Current Default (0.000 mm)\n\
                          • 4 = Tighter (+0.050 mm)   • 5 = Tightest (+0.100 mm)",
                     );

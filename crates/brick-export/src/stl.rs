@@ -71,8 +71,8 @@ pub fn export_stl_zip(project: &PackedProject, path: &Path) -> Result<()> {
         manifest.push_str(&format!("=== {} ===\n", plate.name));
         for th in &plate.toolheads {
             manifest.push_str(&format!(
-                "  Toolhead T{} (Extruder {}): {} ({}) - {} parts\n",
-                th.extruder,
+                "  Toolhead T{} (Filament {}): {} ({}) - {} parts\n",
+                th.toolhead,
                 th.extruder,
                 th.color.name,
                 th.color.hex_with_hash(),
@@ -80,19 +80,19 @@ pub fn export_stl_zip(project: &PackedProject, path: &Path) -> Result<()> {
             ));
         }
 
-        // Count quantities per (mesh_index, extruder) on this plate
+        // Count quantities per (mesh_index, toolhead) on this plate
         let mut counts: std::collections::BTreeMap<(usize, usize), usize> =
             std::collections::BTreeMap::new();
         for inst in &plate.instances {
-            *counts.entry((inst.mesh_index, inst.extruder)).or_insert(0) += 1;
+            *counts.entry((inst.mesh_index, inst.toolhead)).or_insert(0) += 1;
         }
 
-        for ((mesh_idx, extruder), qty) in counts {
+        for ((mesh_idx, toolhead), qty) in counts {
             let (label, color, mesh) = &project.meshes[mesh_idx];
             let entry_name = format!(
                 "plate_{:02}/T{}_{}/{}_x{}.stl",
                 plate.plate_index,
-                extruder,
+                toolhead,
                 sanitize(&color.name),
                 sanitize(label),
                 qty

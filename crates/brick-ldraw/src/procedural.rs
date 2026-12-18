@@ -31,6 +31,9 @@ pub fn generate_procedural_brick(part_id: &str) -> Option<TaggedMesh> {
         "32524" => Some(build_technic_beam(7)),
         "3705" => Some(build_technic_axle(32.0)),
         "2780" => Some(build_technic_pin()),
+        "32123" => Some(build_technic_bush_half()),
+        "18654" => Some(build_technic_pin_connector_1l()),
+        "43093" => Some(build_technic_axle_pin()),
         _ => None,
     }
 }
@@ -234,6 +237,125 @@ fn build_technic_pin() -> TaggedMesh {
     mesh
 }
 
+/// Builds a procedural 1/2 Technic bush (`32123`) lying flat with a vertical `+` axle hole.
+pub fn build_technic_bush_half() -> TaggedMesh {
+    let mut mesh = TaggedMesh::new();
+    let r_out = 3.8_f32;
+    let height = 3.9_f32;
+    let s = 2.4_f32;
+    let a = 0.9_f32;
+
+    let mut ob = Vec::with_capacity(SEGMENTS);
+    let mut ot = Vec::with_capacity(SEGMENTS);
+    for i in 0..SEGMENTS {
+        let ang = (i as f32 / SEGMENTS as f32) * TAU;
+        let (ca, sa) = (ang.cos(), ang.sin());
+        ob.push(push_v(&mut mesh, Vec3::new(r_out * ca, r_out * sa, 0.0)));
+        ot.push(push_v(&mut mesh, Vec3::new(r_out * ca, r_out * sa, height)));
+    }
+
+    // 12 CCW vertices of the centered `+` cross-axle hole paired with outer ring indices
+    let cross_pts: [(f32, f32, usize); 12] = [
+        (s, a, 3),
+        (a, a, 6),
+        (a, s, 9),
+        (-a, s, 15),
+        (-a, a, 18),
+        (-s, a, 21),
+        (-s, -a, 27),
+        (-a, -a, 30),
+        (-a, -s, 33),
+        (a, -s, 39),
+        (a, -a, 42),
+        (s, -a, 45),
+    ];
+    let mut ib = Vec::with_capacity(12);
+    let mut it = Vec::with_capacity(12);
+    for &(x, y, _) in &cross_pts {
+        ib.push(push_v(&mut mesh, Vec3::new(x, y, 0.0)));
+        it.push(push_v(&mut mesh, Vec3::new(x, y, height)));
+    }
+
+    // Outer cylinder wall
+    for i in 0..SEGMENTS {
+        let n = (i + 1) % SEGMENTS;
+        mesh.triangles.push(Triangle {
+            indices: [ob[i], ob[n], ot[n]],
+            zone: FitZone::OuterWall,
+        });
+        mesh.triangles.push(Triangle {
+            indices: [ob[i], ot[n], ot[i]],
+            zone: FitZone::OuterWall,
+        });
+    }
+
+    // Inner cross-axle hole walls (inward facing) and top/bottom annulus caps
+    for m in 0..12 {
+        let mn = (m + 1) % 12;
+        mesh.triangles.push(Triangle {
+            indices: [ib[mn], ib[m], it[m]],
+            zone: FitZone::TechnicAxleHole,
+        });
+        mesh.triangles.push(Triangle {
+            indices: [ib[mn], it[m], it[mn]],
+            zone: FitZone::TechnicAxleHole,
+        });
+
+        let k_start = cross_pts[m].2;
+        let k_end = cross_pts[mn].2;
+        let steps = (k_end + SEGMENTS - k_start) % SEGMENTS;
+        for s_idx in 0..steps {
+            let k0 = (k_start + s_idx) % SEGMENTS;
+            let k1 = (k0 + 1) % SEGMENTS;
+            mesh.triangles.push(Triangle {
+                indices: [ot[k0], ot[k1], it[m]],
+                zone: FitZone::Neutral,
+            });
+            mesh.triangles.push(Triangle {
+                indices: [ob[k1], ob[k0], ib[m]],
+                zone: FitZone::Neutral,
+            });
+        }
+        mesh.triangles.push(Triangle {
+            indices: [ot[k_end], it[mn], it[m]],
+            zone: FitZone::Neutral,
+        });
+        mesh.triangles.push(Triangle {
+            indices: [ob[k_end], ib[m], ib[mn]],
+            zone: FitZone::Neutral,
+        });
+    }
+
+    mesh
+}
+
+/// Builds a procedural 1L Technic Pin Connector (`18654`) with a vertical pin hole.
+pub fn build_technic_pin_connector_1l() -> TaggedMesh {
+    let mut mesh = TaggedMesh::new();
+    add_hollow_tube_zoned(
+        &mut mesh,
+        0.0,
+        0.0,
+        0.0,
+        8.0,
+        3.8,
+        2.4,
+        FitZone::OuterWall,
+        FitZone::TechnicPinHole,
+    );
+    mesh
+}
+
+/// Builds an upright Technic Axle-Pin (`43093`): pin at bottom (`Z=0..7.6`), collar, cross-axle on top.
+pub fn build_technic_axle_pin() -> TaggedMesh {
+    let mut mesh = TaggedMesh::new();
+    add_closed_cylinder(&mut mesh, 0.0, 0.0, 0.0, 7.6, 2.4, FitZone::TechnicPin);
+    add_closed_cylinder(&mut mesh, 0.0, 0.0, 7.6, 8.4, 3.0, FitZone::Neutral);
+    add_box(&mut mesh, -2.4, -0.9, 8.4, 2.4, 0.9, 15.8, FitZone::TechnicAxle);
+    add_box(&mut mesh, -0.9, -2.4, 8.4, 0.9, 2.4, 15.8, FitZone::TechnicAxle);
+    mesh
+}
+
 pub fn add_box(
     mesh: &mut TaggedMesh,
     x0: f32,
@@ -353,6 +475,20 @@ pub fn add_hollow_tube(
     r_in: f32,
     zone: FitZone,
 ) {
+    add_hollow_tube_zoned(mesh, cx, cy, z0, z1, r_out, r_in, zone, zone);
+}
+
+pub fn add_hollow_tube_zoned(
+    mesh: &mut TaggedMesh,
+    cx: f32,
+    cy: f32,
+    z0: f32,
+    z1: f32,
+    r_out: f32,
+    r_in: f32,
+    outer_zone: FitZone,
+    inner_zone: FitZone,
+) {
     let mut ob = Vec::with_capacity(SEGMENTS);
     let mut ot = Vec::with_capacity(SEGMENTS);
     let mut ib = Vec::with_capacity(SEGMENTS);
@@ -370,11 +506,11 @@ pub fn add_hollow_tube(
     for i in 0..SEGMENTS {
         let n = (i + 1) % SEGMENTS;
         // Outer wall
-        mesh.triangles.push(Triangle { indices: [ob[i], ob[n], ot[n]], zone });
-        mesh.triangles.push(Triangle { indices: [ob[i], ot[n], ot[i]], zone });
+        mesh.triangles.push(Triangle { indices: [ob[i], ob[n], ot[n]], zone: outer_zone });
+        mesh.triangles.push(Triangle { indices: [ob[i], ot[n], ot[i]], zone: outer_zone });
         // Inner wall (inward facing)
-        mesh.triangles.push(Triangle { indices: [ib[n], ib[i], it[i]], zone });
-        mesh.triangles.push(Triangle { indices: [ib[n], it[i], it[n]], zone });
+        mesh.triangles.push(Triangle { indices: [ib[n], ib[i], it[i]], zone: inner_zone });
+        mesh.triangles.push(Triangle { indices: [ib[n], it[i], it[n]], zone: inner_zone });
         // Bottom ring (-Z)
         mesh.triangles.push(Triangle { indices: [ob[n], ob[i], ib[i]], zone: FitZone::Neutral });
         mesh.triangles.push(Triangle { indices: [ob[n], ib[i], ib[n]], zone: FitZone::Neutral });

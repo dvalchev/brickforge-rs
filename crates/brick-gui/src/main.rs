@@ -2,11 +2,13 @@ mod calibration_wizard;
 mod viewport;
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use brick_catalog::{
-    import_parts_list, sync_rebrickable_csvs, CatalogDb, CatalogStats, RebrickableApiClient,
+    download_instruction_pdf, fetch_lego_instruction_pdfs, import_parts_list,
+    lego_instructions_url, rebrickable_set_url, sync_rebrickable_csvs, CatalogDb, CatalogStats,
+    InstructionBooklet, RebrickableApiClient, SetSizeFilter, SetSortOrder,
 };
 use brick_core::{
     AppPaths, BrickColor, ColorPackingMode, FitProfile, FitZone, PartSummary, PrinterProfile,
@@ -65,6 +67,12 @@ struct BrickForgeApp {
     api_key: String,
     use_online_api: bool,
     set_results: Vec<SetSummary>,
+    set_years: Vec<i32>,
+    set_year_filter: Option<i32>,
+    set_size_filter: SetSizeFilter,
+    set_sort: SetSortOrder,
+    set_page: usize,
+    set_total_matches: usize,
     part_results: Vec<PartSummary>,
     colors: Vec<BrickColor>,
     selected_picker_color_idx: usize,
@@ -72,9 +80,19 @@ struct BrickForgeApp {
     missing_pieces_mode: bool,
     collapsed_trays: HashSet<i32>,
 
+    current_set_num: Option<String>,
     project_title: String,
     queue: Vec<ProjectItem>,
     selected_queue_idx: Option<usize>,
+
+    // Build Instructions modal
+    instructions_open: bool,
+    instructions_set_num: String,
+    instructions_booklets: Vec<InstructionBooklet>,
+    instructions_loading: bool,
+    instructions_error: Option<String>,
+    instructions_rx: Option<Receiver<Result<Vec<InstructionBooklet>, String>>>,
+    pdf_download_rx: Option<Receiver<Result<PathBuf, String>>>,
 
     // 3D Preview & Packed Plates
     view_mode: ViewMode,
@@ -106,7 +124,10 @@ impl BrickForgeApp {
         let stats = db.stats().unwrap_or_default();
         let ldraw = LDrawLibrary::open(&paths.ldraw_dir);
         let colors = db.list_colors().unwrap_or_default();
-        let set_results = db.search_sets("", 25).unwrap_or_default();
+        let set_years = db.list_set_years().unwrap_or_default();
+        let (set_results, set_total_matches) = db
+            .browse_sets("", None, SetSizeFilter::All, SetSortOrder::NewestFirst, 100, 0)
+            .unwrap_or_default();
         let part_results = db.search_parts("", 30).unwrap_or_default();
         let orca_found = find_snapmaker_orca().is_some();
         let api_key = std::env::var("REBRICKABLE_API_KEY").unwrap_or_default();
@@ -139,15 +160,29 @@ impl BrickForgeApp {
             api_key,
             use_online_api: false,
             set_results,
+            set_years,
+            set_year_filter: None,
+            set_size_filter: SetSizeFilter::All,
+            set_sort: SetSortOrder::NewestFirst,
+            set_page: 0,
+            set_total_matches,
             part_results,
             colors,
             selected_picker_color_idx: 0,
             picker_qty: 1,
             missing_pieces_mode: false,
             collapsed_trays: HashSet::new(),
+            current_set_num: Some("EDU-001".into()),
             project_title: "EDU-001 — Snapmaker U1 4-Color Starter Kit".into(),
             queue: Vec::new(),
             selected_queue_idx: None,
+            instructions_open: false,
+            instructions_set_num: String::new(),
+            instructions_booklets: Vec::new(),
+            instructions_loading: false,
+            instructions_error: None,
+            instructions_rx: None,
+            pdf_download_rx: None,
             view_mode: ViewMode::FitZones,
             camera: OrbitCamera::default(),
             viewport_tex: None,
@@ -183,6 +218,7 @@ impl BrickForgeApp {
     fn load_set(&mut self, set_num: &str) {
         let mut loaded_items = Vec::new();
         let mut title = set_num.to_string();
+        let mut resolved_set_num = set_num.to_string();
 
         if self.use_online_api && !self.api_key.trim().is_empty() {
             if let Ok(client) = RebrickableApiClient::new(self.api_key.clone()) {
@@ -202,6 +238,7 @@ impl BrickForgeApp {
             match self.db.get_set_inventory(set_num) {
                 Ok((set_info, inv)) => {
                     if let Some(s) = set_info {
+                        resolved_set_num = s.set_num.clone();
                         title = format!("{} — {}", s.set_num, s.name);
                     }
                     loaded_items = inv;
@@ -221,6 +258,7 @@ impl BrickForgeApp {
             return;
         }
 
+        self.current_set_num = Some(resolved_set_num);
         self.project_title = title;
         self.missing_pieces_mode = false;
         self.queue = loaded_items
@@ -257,6 +295,7 @@ impl BrickForgeApp {
                 for item in &mut items {
                     item.has_geometry = self.ldraw.has_part(&item.ldraw_id);
                 }
+                self.current_set_num = None;
                 self.project_title = format!("Imported: {}", title);
                 self.missing_pieces_mode = false;
                 self.queue = items;
@@ -359,6 +398,8 @@ impl BrickForgeApp {
                     color: item.color.clone(),
                     quantity: item.quantity,
                     mesh: fitted,
+                    enable_support: false,
+                    object_name: None,
                 });
             }
         }
@@ -428,10 +469,11 @@ impl BrickForgeApp {
                         Ok(stats) => {
                             self.stats = stats.clone();
                             self.colors = self.db.list_colors().unwrap_or_default();
-                            self.set_results =
-                                self.db.search_sets(&self.set_query, 30).unwrap_or_default();
+                            self.set_years = self.db.list_set_years().unwrap_or_default();
+                            self.set_page = 0;
+                            self.refresh_set_browse();
                             self.part_results =
-                                self.db.search_parts(&self.part_query, 30).unwrap_or_default();
+                                self.db.search_parts(&self.part_query, 50).unwrap_or_default();
                             self.status_msg = format!(
                                 "Catalog synced: {} sets, {} parts, {} colors!",
                                 stats.sets_count, stats.parts_count, stats.colors_count
@@ -464,6 +506,104 @@ impl BrickForgeApp {
             self.bg_rx = None;
             self.bg_progress = None;
         }
+
+        if let Some(rx) = &self.instructions_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.instructions_loading = false;
+                match res {
+                    Ok(booklets) => {
+                        self.instructions_booklets = booklets;
+                        self.instructions_error = None;
+                    }
+                    Err(e) => {
+                        self.instructions_booklets.clear();
+                        self.instructions_error = Some(e);
+                    }
+                }
+                self.instructions_rx = None;
+            }
+        }
+
+        if let Some(rx) = &self.pdf_download_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(path) => {
+                        open_external_target(&path.to_string_lossy());
+                        self.status_msg = format!("Opened local manual PDF: {}", path.display());
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Failed to download PDF: {e}");
+                    }
+                }
+                self.pdf_download_rx = None;
+            }
+        }
+    }
+
+    fn refresh_set_browse(&mut self) {
+        const PAGE_SIZE: usize = 100;
+        if self.use_online_api && !self.api_key.trim().is_empty() && !self.set_query.trim().is_empty() {
+            let results = RebrickableApiClient::new(self.api_key.clone())
+                .and_then(|c| c.search_sets(&self.set_query, 50))
+                .unwrap_or_default();
+            self.set_total_matches = results.len();
+            self.set_results = results;
+            self.set_page = 0;
+            return;
+        }
+        let offset = self.set_page * PAGE_SIZE;
+        match self.db.browse_sets(
+            &self.set_query,
+            self.set_year_filter,
+            self.set_size_filter,
+            self.set_sort,
+            PAGE_SIZE,
+            offset,
+        ) {
+            Ok((rows, total)) => {
+                self.set_total_matches = total;
+                self.set_results = rows;
+            }
+            Err(e) => {
+                self.status_msg = format!("Failed to browse sets: {e}");
+            }
+        }
+    }
+
+    fn open_instructions_for(&mut self, set_num: &str) {
+        let sn = set_num.trim().to_string();
+        if sn.is_empty() {
+            return;
+        }
+        self.instructions_open = true;
+        self.instructions_set_num = sn.clone();
+        self.instructions_booklets.clear();
+        self.instructions_error = None;
+        self.instructions_loading = true;
+
+        let (tx, rx) = mpsc::channel();
+        self.instructions_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = fetch_lego_instruction_pdfs(&sn).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+    }
+
+    fn download_and_open_booklet(&mut self, booklet: &InstructionBooklet) {
+        let url = booklet.pdf_url.clone();
+        let filename = booklet.filename.clone();
+        let dest_dir = self
+            .paths
+            .data_dir
+            .join("instructions")
+            .join(&self.instructions_set_num);
+        self.status_msg = format!("Downloading {}...", booklet.title);
+        let (tx, rx) = mpsc::channel();
+        self.pdf_download_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = download_instruction_pdf(&url, &dest_dir, &filename).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
     }
 
     fn export_3mf(&mut self, launch_orca: bool) {
@@ -520,31 +660,29 @@ impl BrickForgeApp {
         }
     }
 
-    fn build_calibration_packed(&self) -> PackedProject {
-        let coupons = generate_calibration_plate(&self.fit_profile);
+    fn build_calibration_packed(&mut self) -> PackedProject {
+        let coupons = generate_calibration_plate(&self.fit_profile, Some(&mut self.ldraw));
         let color = BrickColor {
-            id: 71,
-            name: "Light Bluish Gray".into(),
-            rgb: "A0A5A9".into(),
+            id: 25,
+            name: "Orange".into(),
+            rgb: "F2754E".into(),
             is_trans: false,
         };
         let parts: Vec<PackablePart> = coupons
             .into_iter()
-            .map(|c| {
-                let mut m = c.mesh;
-                m.center_on_build_plate();
-                PackablePart {
-                    part_num: format!("CALIB_{}", c.index),
-                    part_name: c.label,
-                    ldraw_id: "3003".into(),
-                    color: color.clone(),
-                    quantity: 1,
-                    mesh: m,
-                }
+            .map(|c| PackablePart {
+                part_num: format!("FIT_{}_{}", c.part_id, c.index),
+                part_name: c.label.clone(),
+                ldraw_id: c.part_id,
+                color: color.clone(),
+                quantity: 1,
+                mesh: c.mesh,
+                enable_support: c.enable_support,
+                object_name: Some(c.label),
             })
             .collect();
         pack_project(
-            "Snapmaker U1 Fit Calibration Plate (1-5)",
+            "Fit test",
             &parts,
             self.current_printer(),
             ColorPackingMode::SingleColorPerPlate,
@@ -606,8 +744,86 @@ impl eframe::App for BrickForgeApp {
         self.poll_background();
         self.handle_dropped_files(ctx);
         self.update_fitted_preview_if_dirty();
-        if self.bg_rx.is_some() {
+        if self.bg_rx.is_some()
+            || self.instructions_rx.is_some()
+            || self.pdf_download_rx.is_some()
+        {
             ctx.request_repaint();
+        }
+
+        // --- BUILD INSTRUCTIONS MODAL ---
+        if self.instructions_open {
+            let mut keep_open = self.instructions_open;
+            let sn = self.instructions_set_num.clone();
+            let lego_url = lego_instructions_url(&sn);
+            let rb_url = rebrickable_set_url(&sn);
+            let mut booklet_to_download: Option<InstructionBooklet> = None;
+
+            egui::Window::new(format!("Build Instructions — Set {}", sn))
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(540.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Open Official LEGO Instructions Page").clicked() {
+                            open_external_target(&lego_url);
+                        }
+                        if ui.button("Open on Rebrickable").clicked() {
+                            open_external_target(&rb_url);
+                        }
+                    });
+                    ui.label(egui::RichText::new(&lego_url).weak().size(11.0));
+                    ui.separator();
+
+                    ui.strong("Official PDF Booklets");
+                    ui.add_space(4.0);
+                    if self.instructions_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Fetching official PDF booklets from LEGO.com...");
+                        });
+                    } else if let Some(err) = &self.instructions_error {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(240, 180, 90),
+                            format!("Could not fetch PDF list automatically: {err}"),
+                        );
+                        ui.label("Use 'Open Official LEGO Instructions Page' above to view/download manuals in your browser.");
+                    } else if self.instructions_booklets.is_empty() {
+                        ui.label("No direct PDF booklets detected on LEGO.com for this set number. Use the links above to check LEGO.com or Rebrickable.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for b in &self.instructions_booklets {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&b.title);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        self.pdf_download_rx.is_none(),
+                                                        egui::Button::new("Download & Open PDF"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    booklet_to_download = Some(b.clone());
+                                                }
+                                                if ui.button("Open in Browser").clicked() {
+                                                    open_external_target(&b.pdf_url);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                });
+            self.instructions_open = keep_open;
+            if let Some(b) = booklet_to_download {
+                self.download_and_open_booklet(&b);
+            }
         }
 
         // --- 2-STEP CALIBRATION WIZARD MODAL ---
@@ -1088,22 +1304,81 @@ impl eframe::App for BrickForgeApp {
                         }
                     }
                     LeftTab::SearchSets => {
+                        let mut query_changed = false;
                         ui.horizontal(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.set_query)
-                                    .desired_width(190.0)
-                                    .hint_text("Search sets..."),
+                                    .desired_width(175.0)
+                                    .hint_text("Filter by set # or name..."),
                             );
                             if ui.button("Search").clicked() || r.changed() {
-                                self.set_results = if self.use_online_api && !self.api_key.is_empty() {
-                                    RebrickableApiClient::new(self.api_key.clone())
-                                        .and_then(|c| c.search_sets(&self.set_query, 30))
-                                        .unwrap_or_default()
-                                } else {
-                                    self.db.search_sets(&self.set_query, 40).unwrap_or_default()
-                                };
+                                query_changed = true;
+                            }
+                            if !self.set_query.is_empty() && ui.button("Clear").clicked() {
+                                self.set_query.clear();
+                                query_changed = true;
                             }
                         });
+
+                        // Filter & Sort row (browse all sets without relying on search)
+                        ui.horizontal_wrapped(|ui| {
+                            let year_lbl = self
+                                .set_year_filter
+                                .map(|y| y.to_string())
+                                .unwrap_or_else(|| "All years".to_string());
+                            egui::ComboBox::from_id_salt("sets_year_filter")
+                                .width(82.0)
+                                .selected_text(year_lbl)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut self.set_year_filter, None, "All years")
+                                        .changed()
+                                    {
+                                        query_changed = true;
+                                    }
+                                    for &y in &self.set_years {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.set_year_filter,
+                                                Some(y),
+                                                y.to_string(),
+                                            )
+                                            .changed()
+                                        {
+                                            query_changed = true;
+                                        }
+                                    }
+                                });
+
+                            egui::ComboBox::from_id_salt("sets_size_filter")
+                                .width(110.0)
+                                .selected_text(self.set_size_filter.label())
+                                .show_ui(ui, |ui| {
+                                    for f in SetSizeFilter::ALL {
+                                        if ui
+                                            .selectable_value(&mut self.set_size_filter, f, f.label())
+                                            .changed()
+                                        {
+                                            query_changed = true;
+                                        }
+                                    }
+                                });
+
+                            egui::ComboBox::from_id_salt("sets_sort_order")
+                                .width(100.0)
+                                .selected_text(self.set_sort.label())
+                                .show_ui(ui, |ui| {
+                                    for s in SetSortOrder::ALL {
+                                        if ui
+                                            .selectable_value(&mut self.set_sort, s, s.label())
+                                            .changed()
+                                        {
+                                            query_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
                         ui.checkbox(&mut self.use_online_api, "Live Rebrickable API (optional key)");
                         if self.use_online_api {
                             ui.add(
@@ -1112,13 +1387,63 @@ impl eframe::App for BrickForgeApp {
                                     .hint_text("REBRICKABLE_API_KEY"),
                             );
                         }
+
+                        if query_changed {
+                            self.set_page = 0;
+                            self.refresh_set_browse();
+                        }
+
+                        // Pagination bar across the entire local DB
+                        const PAGE_SIZE: usize = 100;
+                        let total_pages = self.set_total_matches.div_ceil(PAGE_SIZE).max(1);
+                        let mut page_changed = false;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.set_page > 0, egui::Button::new("◀ Prev"))
+                                .clicked()
+                            {
+                                self.set_page = self.set_page.saturating_sub(1);
+                                page_changed = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Page {} / {} ({} sets)",
+                                    self.set_page + 1,
+                                    total_pages,
+                                    self.set_total_matches
+                                ))
+                                .size(11.5),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.set_page + 1 < total_pages,
+                                    egui::Button::new("Next ▶"),
+                                )
+                                .clicked()
+                            {
+                                self.set_page += 1;
+                                page_changed = true;
+                            }
+                        });
+                        if page_changed {
+                            self.refresh_set_browse();
+                        }
+
                         ui.separator();
                         let mut to_load = None;
+                        let mut to_manual = None;
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for s in &self.set_results {
                                 ui.horizontal(|ui| {
                                     if ui.button("Load").clicked() {
                                         to_load = Some(s.set_num.clone());
+                                    }
+                                    if ui
+                                        .small_button("Manual")
+                                        .on_hover_text("View/open build instructions for this set")
+                                        .clicked()
+                                    {
+                                        to_manual = Some(s.set_num.clone());
                                     }
                                     ui.label(format!(
                                         "{} ({}) — {} [{} pcs]",
@@ -1129,6 +1454,9 @@ impl eframe::App for BrickForgeApp {
                         });
                         if let Some(sn) = to_load {
                             self.load_set(&sn);
+                        }
+                        if let Some(sn) = to_manual {
+                            self.open_instructions_for(&sn);
                         }
                     }
                     LeftTab::PartPicker => {
@@ -1296,6 +1624,18 @@ impl eframe::App for BrickForgeApp {
                 if ui.button("Download STL .zip").clicked() {
                     self.export_stl_bundle();
                 }
+                if let Some(sn) = self.current_set_num.clone() {
+                    if !sn.eq_ignore_ascii_case("EDU-001") {
+                        ui.separator();
+                        if ui
+                            .button("Build Instructions")
+                            .on_hover_text("Open official LEGO PDF booklets & Rebrickable links")
+                            .clicked()
+                        {
+                            self.open_instructions_for(&sn);
+                        }
+                    }
+                }
             });
             ui.separator();
 
@@ -1430,6 +1770,23 @@ impl eframe::App for BrickForgeApp {
                 }
             }
         });
+    }
+}
+
+fn open_external_target(target: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
     }
 }
 

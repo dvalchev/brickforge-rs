@@ -210,6 +210,8 @@ fn main() -> Result<()> {
                             color: item.color,
                             quantity: item.quantity,
                             mesh: fitted,
+                            enable_support: false,
+                            object_name: None,
                         });
                     }
                     Err(_) => {
@@ -276,37 +278,36 @@ fn main() -> Result<()> {
             );
         }
         Commands::Calibrate { out, open } => {
+            let mut ldraw = LDrawLibrary::open(&paths.ldraw_dir);
             let fit = FitProfile::snapmaker_u1_pla_04();
-            let coupons = generate_calibration_plate(&fit);
+            let coupons = generate_calibration_plate(&fit, Some(&mut ldraw));
             let color = BrickColor {
-                id: 71,
-                name: "Light Bluish Gray".into(),
-                rgb: "A0A5A9".into(),
+                id: 25,
+                name: "Orange".into(),
+                rgb: "F2754E".into(),
                 is_trans: false,
             };
             let parts: Vec<PackablePart> = coupons
                 .into_iter()
-                .map(|c| {
-                    let mut mesh = c.mesh;
-                    mesh.center_on_build_plate();
-                    PackablePart {
-                        part_num: format!("CALIB_{}", c.index),
-                        part_name: c.label,
-                        ldraw_id: "3003".into(),
-                        color: color.clone(),
-                        quantity: 1,
-                        mesh,
-                    }
+                .map(|c| PackablePart {
+                    part_num: format!("FIT_{}_{}", c.part_id, c.index),
+                    part_name: c.label.clone(),
+                    ldraw_id: c.part_id,
+                    color: color.clone(),
+                    quantity: 1,
+                    mesh: c.mesh,
+                    enable_support: c.enable_support,
+                    object_name: Some(c.label),
                 })
                 .collect();
             let packed = pack_project(
-                "Snapmaker U1 Clutch Calibration",
+                "Fit test",
                 &parts,
                 &PrinterProfile::snapmaker_u1_04(),
                 ColorPackingMode::SingleColorPerPlate,
             );
             export_snapmaker_u1_3mf(&packed, &out)?;
-            println!("Exported 5-coupon calibration plate -> {}", out.display());
+            println!("Exported 20-coupon numbered calibration plate -> {}", out.display());
             if open {
                 let exe = open_in_snapmaker_orca(&out)?;
                 println!("Opened in {}", exe.display());
