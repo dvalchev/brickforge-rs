@@ -1,18 +1,20 @@
 mod calibration_wizard;
+mod pdf_viewer;
+mod theme;
+mod thumbs;
 mod viewport;
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
 use brick_catalog::{
-    download_instruction_pdf, fetch_lego_instruction_pdfs, import_parts_list,
-    lego_instructions_url, rebrickable_set_url, sync_rebrickable_csvs, CatalogDb, CatalogStats,
-    InstructionBooklet, RebrickableApiClient, SetSizeFilter, SetSortOrder,
+    import_parts_list, sync_rebrickable_csvs, CatalogDb, CatalogStats, RebrickableApiClient,
+    SetSizeFilter, SetSortOrder,
 };
 use brick_core::{
-    AppPaths, BrickColor, ColorPackingMode, FitProfile, FitZone, PartSummary, PrinterProfile,
-    ProjectItem, SetSummary, TaggedMesh,
+    reduce_colors_by_similarity, AppPaths, BrickColor, ColorPackingMode, FitProfile, FitZone,
+    PartSummary, PrinterProfile, ProjectItem, SetSummary, TaggedMesh,
 };
 use brick_export::{
     export_snapmaker_u1_3mf, export_stl_file, export_stl_zip, find_snapmaker_orca,
@@ -25,6 +27,13 @@ use brick_ldraw::{download_ldraw_library, LDrawLibrary};
 use brick_pack::{pack_project, PackablePart, PackedProject};
 use calibration_wizard::{CalibrationAction, CalibrationWizard};
 use eframe::egui;
+use pdf_viewer::EmbeddedPdfViewer;
+use theme::{
+    apply_studio_fonts, apply_studio_theme, card_frame, chevron_button, clickable_stat_pill,
+    fit_zone_slider, primary_cta_button, section_header, stat_pill, theme_icon_button,
+    toggle_switch, yellow_calibrate_button, FontPreset, StudioTheme, UiSettings,
+};
+use thumbs::ThumbnailCache;
 use viewport::{draw_mesh_viewport, draw_plate_layout, zone_color32, OrbitCamera, ViewMode};
 
 #[derive(PartialEq, Eq)]
@@ -55,6 +64,7 @@ struct BrickForgeApp {
     selected_profile_idx: usize,
     fit_profile: FitProfile,
     fit_code_input: String,
+    show_fit_pane: bool,
     show_profiles_section: bool,
     show_manual_fit: bool,
     show_advanced_fit: bool,
@@ -62,6 +72,7 @@ struct BrickForgeApp {
 
     // Search, Color Trays & Missing-Pieces Mode
     left_tab: LeftTab,
+    quick_set_num: String,
     set_query: String,
     part_query: String,
     api_key: String,
@@ -81,18 +92,23 @@ struct BrickForgeApp {
     collapsed_trays: HashSet<i32>,
 
     current_set_num: Option<String>,
+    current_set_img_url: Option<String>,
     project_title: String,
     queue: Vec<ProjectItem>,
     selected_queue_idx: Option<usize>,
 
-    // Build Instructions modal
-    instructions_open: bool,
-    instructions_set_num: String,
-    instructions_booklets: Vec<InstructionBooklet>,
-    instructions_loading: bool,
-    instructions_error: Option<String>,
-    instructions_rx: Option<Receiver<Result<Vec<InstructionBooklet>, String>>>,
-    pdf_download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    // Theme, Typography, Thumbnails & Embedded PDF Instructions Viewer
+    theme: StudioTheme,
+    font_preset: FontPreset,
+    theme_applied: bool,
+    thumbs: ThumbnailCache,
+    pdf_viewer: EmbeddedPdfViewer,
+
+    // Non-destructive Color Palette & Similarity Reduction
+    show_colors_panel: bool,
+    color_remap: HashMap<i32, BrickColor>,
+    locked_color_ids: HashSet<i32>,
+    reduce_target_colors: usize,
 
     // 3D Preview & Packed Plates
     view_mode: ViewMode,
@@ -131,11 +147,20 @@ impl BrickForgeApp {
         let part_results = db.search_parts("", 30).unwrap_or_default();
         let orca_found = find_snapmaker_orca().is_some();
         let api_key = std::env::var("REBRICKABLE_API_KEY").unwrap_or_default();
+        let ui_settings = UiSettings::load(&paths.data_dir.join("ui_settings.json"));
         let saved_profiles = FitProfile::load_all_profiles(&paths.profiles_dir);
-        let fit_profile = saved_profiles
-            .first()
-            .cloned()
+        let fit_profile = ui_settings
+            .active_fit_profile
+            .clone()
+            .or_else(|| saved_profiles.first().cloned())
             .unwrap_or_else(FitProfile::snapmaker_u1_pla_04);
+        let selected_profile_idx = saved_profiles
+            .iter()
+            .position(|p| p.name == fit_profile.name)
+            .unwrap_or(0);
+
+        let thumbs = ThumbnailCache::new(paths.data_dir.join("thumbs"));
+        let pdf_viewer = EmbeddedPdfViewer::new(paths.data_dir.join("instructions"));
 
         let mut app = Self {
             paths,
@@ -147,14 +172,16 @@ impl BrickForgeApp {
             selected_printer_idx: 0,
             packing_mode: ColorPackingMode::MultiToolhead,
             saved_profiles,
-            selected_profile_idx: 0,
+            selected_profile_idx,
             fit_profile,
             fit_code_input: String::new(),
-            show_profiles_section: false,
-            show_manual_fit: true,
-            show_advanced_fit: false,
+            show_fit_pane: ui_settings.show_fit_pane,
+            show_profiles_section: ui_settings.show_profiles_section,
+            show_manual_fit: ui_settings.show_manual_fit,
+            show_advanced_fit: ui_settings.show_advanced_fit,
             calibration_wizard: CalibrationWizard::default(),
             left_tab: LeftTab::ColorTrays,
+            quick_set_num: String::new(),
             set_query: String::new(),
             part_query: String::new(),
             api_key,
@@ -173,16 +200,19 @@ impl BrickForgeApp {
             missing_pieces_mode: false,
             collapsed_trays: HashSet::new(),
             current_set_num: Some("EDU-001".into()),
+            current_set_img_url: None,
             project_title: "EDU-001 — Snapmaker U1 4-Color Starter Kit".into(),
             queue: Vec::new(),
             selected_queue_idx: None,
-            instructions_open: false,
-            instructions_set_num: String::new(),
-            instructions_booklets: Vec::new(),
-            instructions_loading: false,
-            instructions_error: None,
-            instructions_rx: None,
-            pdf_download_rx: None,
+            theme: ui_settings.theme,
+            font_preset: ui_settings.font_preset,
+            theme_applied: false,
+            thumbs,
+            pdf_viewer,
+            show_colors_panel: false,
+            color_remap: HashMap::new(),
+            locked_color_ids: HashSet::new(),
+            reduce_target_colors: 4,
             view_mode: ViewMode::FitZones,
             camera: OrbitCamera::default(),
             viewport_tex: None,
@@ -219,6 +249,7 @@ impl BrickForgeApp {
         let mut loaded_items = Vec::new();
         let mut title = set_num.to_string();
         let mut resolved_set_num = set_num.to_string();
+        let mut resolved_img_url: Option<String> = None;
 
         if self.use_online_api && !self.api_key.trim().is_empty() {
             if let Ok(client) = RebrickableApiClient::new(self.api_key.clone()) {
@@ -239,6 +270,7 @@ impl BrickForgeApp {
                 Ok((set_info, inv)) => {
                     if let Some(s) = set_info {
                         resolved_set_num = s.set_num.clone();
+                        resolved_img_url = s.img_url.clone();
                         title = format!("{} — {}", s.set_num, s.name);
                     }
                     loaded_items = inv;
@@ -259,8 +291,11 @@ impl BrickForgeApp {
         }
 
         self.current_set_num = Some(resolved_set_num);
+        self.current_set_img_url = resolved_img_url;
         self.project_title = title;
         self.missing_pieces_mode = false;
+        self.color_remap.clear();
+        self.locked_color_ids.clear();
         self.queue = loaded_items
             .into_iter()
             .map(|item| {
@@ -296,8 +331,11 @@ impl BrickForgeApp {
                     item.has_geometry = self.ldraw.has_part(&item.ldraw_id);
                 }
                 self.current_set_num = None;
+                self.current_set_img_url = None;
                 self.project_title = format!("Imported: {}", title);
                 self.missing_pieces_mode = false;
+                self.color_remap.clear();
+                self.locked_color_ids.clear();
                 self.queue = items;
                 self.left_tab = LeftTab::ColorTrays;
                 self.selected_queue_idx = self.queue.iter().position(|q| q.has_geometry);
@@ -339,6 +377,50 @@ impl BrickForgeApp {
         }
     }
 
+    fn save_ui_settings(&self) {
+        let s = UiSettings {
+            theme: self.theme,
+            font_preset: self.font_preset,
+            show_fit_pane: self.show_fit_pane,
+            show_manual_fit: self.show_manual_fit,
+            show_advanced_fit: self.show_advanced_fit,
+            show_profiles_section: self.show_profiles_section,
+            active_fit_profile: Some(self.fit_profile.clone()),
+        };
+        s.save(&self.paths.data_dir.join("ui_settings.json"));
+    }
+
+    fn default_fit_for_current_printer(&self) -> FitProfile {
+        if self.current_printer().nozzle_diameter_mm < 0.3 {
+            FitProfile::snapmaker_u1_pla_02()
+        } else {
+            FitProfile::snapmaker_u1_pla_04()
+        }
+    }
+
+    fn effective_color(&self, orig: &BrickColor) -> BrickColor {
+        self.color_remap
+            .get(&orig.id)
+            .cloned()
+            .unwrap_or_else(|| orig.clone())
+    }
+
+    fn original_enabled_color_counts(&self) -> Vec<(BrickColor, u32)> {
+        let mut by_id: HashMap<i32, (BrickColor, u32)> = HashMap::new();
+        for item in &self.queue {
+            if !item.enabled || item.quantity == 0 {
+                continue;
+            }
+            by_id
+                .entry(item.color.id)
+                .and_modify(|e| e.1 = e.1.saturating_add(item.quantity))
+                .or_insert_with(|| (item.color.clone(), item.quantity));
+        }
+        let mut list: Vec<(BrickColor, u32)> = by_id.into_values().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+        list
+    }
+
     fn refresh_selected_preview(&mut self) {
         let Some(idx) = self.selected_queue_idx else {
             return;
@@ -347,7 +429,7 @@ impl BrickForgeApp {
             return;
         };
         self.preview_label = format!("{} {}", item.part_num, item.part_name);
-        self.preview_color = item.color;
+        self.preview_color = self.effective_color(&item.color);
         self.preview_qty = item.quantity;
 
         match self.ldraw.load_part_mesh(&item.ldraw_id) {
@@ -391,11 +473,12 @@ impl BrickForgeApp {
             }
             if let Ok(raw) = self.ldraw.load_part_mesh(&item.ldraw_id) {
                 let fitted = apply_fit_profile(&raw, &self.fit_profile);
+                let eff_color = self.effective_color(&item.color);
                 packable.push(PackablePart {
                     part_num: item.part_num.clone(),
                     part_name: item.part_name.clone(),
                     ldraw_id: item.ldraw_id.clone(),
-                    color: item.color.clone(),
+                    color: eff_color,
                     quantity: item.quantity,
                     mesh: fitted,
                     enable_support: false,
@@ -506,38 +589,6 @@ impl BrickForgeApp {
             self.bg_rx = None;
             self.bg_progress = None;
         }
-
-        if let Some(rx) = &self.instructions_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.instructions_loading = false;
-                match res {
-                    Ok(booklets) => {
-                        self.instructions_booklets = booklets;
-                        self.instructions_error = None;
-                    }
-                    Err(e) => {
-                        self.instructions_booklets.clear();
-                        self.instructions_error = Some(e);
-                    }
-                }
-                self.instructions_rx = None;
-            }
-        }
-
-        if let Some(rx) = &self.pdf_download_rx {
-            if let Ok(res) = rx.try_recv() {
-                match res {
-                    Ok(path) => {
-                        open_external_target(&path.to_string_lossy());
-                        self.status_msg = format!("Opened local manual PDF: {}", path.display());
-                    }
-                    Err(e) => {
-                        self.status_msg = format!("Failed to download PDF: {e}");
-                    }
-                }
-                self.pdf_download_rx = None;
-            }
-        }
     }
 
     fn refresh_set_browse(&mut self) {
@@ -571,39 +622,14 @@ impl BrickForgeApp {
     }
 
     fn open_instructions_for(&mut self, set_num: &str) {
-        let sn = set_num.trim().to_string();
+        let sn = set_num.trim();
         if sn.is_empty() {
             return;
         }
-        self.instructions_open = true;
-        self.instructions_set_num = sn.clone();
-        self.instructions_booklets.clear();
-        self.instructions_error = None;
-        self.instructions_loading = true;
-
-        let (tx, rx) = mpsc::channel();
-        self.instructions_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = fetch_lego_instruction_pdfs(&sn).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
-        });
-    }
-
-    fn download_and_open_booklet(&mut self, booklet: &InstructionBooklet) {
-        let url = booklet.pdf_url.clone();
-        let filename = booklet.filename.clone();
-        let dest_dir = self
-            .paths
-            .data_dir
-            .join("instructions")
-            .join(&self.instructions_set_num);
-        self.status_msg = format!("Downloading {}...", booklet.title);
-        let (tx, rx) = mpsc::channel();
-        self.pdf_download_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = download_instruction_pdf(&url, &dest_dir, &filename).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
-        });
+        self.pdf_viewer.load_for_set(sn);
+        if !self.pdf_viewer.popped_out {
+            self.view_mode = ViewMode::Instructions;
+        }
     }
 
     fn export_3mf(&mut self, launch_orca: bool) {
@@ -741,88 +767,283 @@ impl BrickForgeApp {
 
 impl eframe::App for BrickForgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.theme_applied {
+            apply_studio_fonts(ctx, self.font_preset);
+            apply_studio_theme(ctx, self.theme, self.font_preset);
+            self.theme_applied = true;
+        }
         self.poll_background();
+        let thumbs_updated = self.thumbs.poll(ctx);
+        let pdf_updated = self.pdf_viewer.poll(ctx);
         self.handle_dropped_files(ctx);
         self.update_fitted_preview_if_dirty();
         if self.bg_rx.is_some()
-            || self.instructions_rx.is_some()
-            || self.pdf_download_rx.is_some()
+            || self.thumbs.is_busy()
+            || self.pdf_viewer.is_busy()
+            || thumbs_updated
+            || pdf_updated
         {
             ctx.request_repaint();
         }
 
-        // --- BUILD INSTRUCTIONS MODAL ---
-        if self.instructions_open {
-            let mut keep_open = self.instructions_open;
-            let sn = self.instructions_set_num.clone();
-            let lego_url = lego_instructions_url(&sn);
-            let rb_url = rebrickable_set_url(&sn);
-            let mut booklet_to_download: Option<InstructionBooklet> = None;
+        // --- POPPED-OUT NATIVE OS WINDOW FOR BUILD INSTRUCTIONS (MULTI-MONITOR & RESIZABLE) ---
+        if self.pdf_viewer.popped_out {
+            let title = if self.pdf_viewer.set_num.is_empty() {
+                "BrickForge-RS — Build Instructions".to_string()
+            } else {
+                format!("BrickForge-RS — Build Instructions (Set {})", self.pdf_viewer.set_num)
+            };
+            let theme = self.theme;
+            let font_preset = self.font_preset;
+            let vp_id = egui::ViewportId::from_hash_of("brickforge_build_instructions_viewport");
+            let builder = egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([920.0, 800.0])
+                .with_min_inner_size([460.0, 400.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                apply_studio_theme(vp_ctx, theme, font_preset);
+                egui::CentralPanel::default().show(vp_ctx, |ui| {
+                    self.pdf_viewer.show_ui(ui, theme, &open_external_target);
+                });
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    self.pdf_viewer.popped_out = false;
+                }
+            });
+        }
 
-            egui::Window::new(format!("Build Instructions — Set {}", sn))
+        // --- PROJECT COLORS & SIMILARITY REDUCTION POPUP ---
+        if self.show_colors_panel {
+            let mut keep_open = self.show_colors_panel;
+            let theme = self.theme;
+            let orig_colors = self.original_enabled_color_counts();
+            let orig_count = orig_colors.len();
+            if orig_count > 0 && self.reduce_target_colors > orig_count {
+                self.reduce_target_colors = orig_count;
+            }
+            if self.reduce_target_colors == 0 {
+                self.reduce_target_colors = orig_count.min(4).max(1);
+            }
+
+            let mut apply_remap: Option<HashMap<i32, BrickColor>> = None;
+            let mut reset_remap = false;
+
+            egui::Window::new("Project Colors & Color Reduction")
                 .open(&mut keep_open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(540.0)
+                .default_size([560.0, 560.0])
                 .show(ctx, |ui| {
+                    let active_count = self
+                        .packed
+                        .as_ref()
+                        .map(|p| p.unique_colors)
+                        .unwrap_or(orig_count);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Open Official LEGO Instructions Page").clicked() {
-                            open_external_target(&lego_url);
-                        }
-                        if ui.button("Open on Rebrickable").clicked() {
-                            open_external_target(&rb_url);
+                        ui.strong(format!(
+                            "Active: {} color(s)  •  Original set: {} color(s)",
+                            active_count, orig_count
+                        ));
+                        if !self.color_remap.is_empty() {
+                            if ui.button("Reset to Original Colors").clicked() {
+                                reset_remap = true;
+                            }
                         }
                     });
-                    ui.label(egui::RichText::new(&lego_url).weak().size(11.0));
                     ui.separator();
 
-                    ui.strong("Official PDF Booklets");
+                    // Active Project Colors List (with Lock/Pin toggle)
+                    ui.strong("Current Set Colors (pin any color to keep it unmerged)");
                     ui.add_space(4.0);
-                    if self.instructions_loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Fetching official PDF booklets from LEGO.com...");
-                        });
-                    } else if let Some(err) = &self.instructions_error {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(240, 180, 90),
-                            format!("Could not fetch PDF list automatically: {err}"),
-                        );
-                        ui.label("Use 'Open Official LEGO Instructions Page' above to view/download manuals in your browser.");
-                    } else if self.instructions_booklets.is_empty() {
-                        ui.label("No direct PDF booklets detected on LEGO.com for this set number. Use the links above to check LEGO.com or Rebrickable.");
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .max_height(260.0)
-                            .show(ui, |ui| {
-                                for b in &self.instructions_booklets {
-                                    ui.horizontal(|ui| {
-                                        ui.label(&b.title);
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        self.pdf_download_rx.is_none(),
-                                                        egui::Button::new("Download & Open PDF"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    booklet_to_download = Some(b.clone());
-                                                }
-                                                if ui.button("Open in Browser").clicked() {
-                                                    open_external_target(&b.pdf_url);
-                                                }
-                                            },
+                    egui::ScrollArea::vertical()
+                        .id_salt("active_colors_scroll")
+                        .max_height(185.0)
+                        .show(ui, |ui| {
+                            for (c, qty) in &orig_colors {
+                                let eff = self.effective_color(c);
+                                let is_merged = eff.id != c.id;
+                                let mut locked = self.locked_color_ids.contains(&c.id);
+                                ui.horizontal(|ui| {
+                                    let [r, g, b] = c.rgb_f32();
+                                    let col = egui::Color32::from_rgb(
+                                        (r * 255.0) as u8,
+                                        (g * 255.0) as u8,
+                                        (b * 255.0) as u8,
+                                    );
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(rect, egui::Rounding::same(3.0), col);
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        egui::Rounding::same(3.0),
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+                                        ),
+                                    );
+                                    ui.label(format!(
+                                        "{} ({}) — {} pcs",
+                                        c.name,
+                                        c.hex_with_hash(),
+                                        qty
+                                    ));
+                                    if is_merged {
+                                        ui.colored_label(
+                                            theme::ACCENT_ORANGE,
+                                            format!("→ {}", eff.name),
                                         );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.checkbox(&mut locked, "Pin").changed() {
+                                                if locked {
+                                                    self.locked_color_ids.insert(c.id);
+                                                } else {
+                                                    self.locked_color_ids.remove(&c.id);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+
+                    if orig_count > 1 {
+                        ui.separator();
+                        ui.strong("Reduce Colors by Perceptual Similarity (CIELAB)");
+                        ui.add_space(4.0);
+                        let min_target = self.locked_color_ids.len().max(1).min(orig_count);
+                        if self.reduce_target_colors < min_target {
+                            self.reduce_target_colors = min_target;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Presets:");
+                            for (preset_n, lbl) in [
+                                (4usize, "4 (1 U1 Pass)"),
+                                (8, "8"),
+                                (12, "12"),
+                                (orig_count, "Original"),
+                            ] {
+                                let clamped = preset_n.clamp(min_target, orig_count);
+                                if ui
+                                    .selectable_label(self.reduce_target_colors == clamped, lbl)
+                                    .clicked()
+                                {
+                                    self.reduce_target_colors = clamped;
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut self.reduce_target_colors, min_target..=orig_count)
+                                .text("Target colors"),
+                        );
+
+                        let preview = reduce_colors_by_similarity(
+                            &orig_colors,
+                            self.reduce_target_colors,
+                            &self.locked_color_ids,
+                        );
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if primary_cta_button(
+                                ui,
+                                &format!("Apply ({} Colors)", preview.groups.len()),
+                            )
+                            .clicked()
+                            {
+                                if preview.groups.len() >= orig_count {
+                                    reset_remap = true;
+                                } else {
+                                    apply_remap = Some(preview.remap.clone());
+                                }
+                            }
+                            if !self.color_remap.is_empty()
+                                && ui.button("Reset to Original").clicked()
+                            {
+                                reset_remap = true;
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Merge Preview:")
+                                .strong()
+                                .size(12.0),
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("color_reduce_preview_scroll")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                for g in &preview.groups {
+                                    card_frame(theme).show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let [r, gr, b] = g.representative.rgb_f32();
+                                            let col = egui::Color32::from_rgb(
+                                                (r * 255.0) as u8,
+                                                (gr * 255.0) as u8,
+                                                (b * 255.0) as u8,
+                                            );
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(14.0, 14.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                egui::Rounding::same(3.0),
+                                                col,
+                                            );
+                                            ui.strong(format!(
+                                                "{} ({} pcs)",
+                                                g.representative.name, g.total_qty
+                                            ));
+                                            if g.members.len() > 1 {
+                                                let merged_names: Vec<String> = g
+                                                    .members
+                                                    .iter()
+                                                    .filter(|(m, _)| m.id != g.representative.id)
+                                                    .map(|(m, q)| format!("{} ({})", m.name, q))
+                                                    .collect();
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "← {}  [max ΔE {:.1}]",
+                                                        merged_names.join(", "),
+                                                        g.max_delta_e
+                                                    ))
+                                                    .weak()
+                                                    .size(11.5),
+                                                );
+                                            }
+                                        });
                                     });
+                                    ui.add_space(3.0);
                                 }
                             });
                     }
                 });
-            self.instructions_open = keep_open;
-            if let Some(b) = booklet_to_download {
-                self.download_and_open_booklet(&b);
+            self.show_colors_panel = keep_open;
+
+            if reset_remap {
+                self.color_remap.clear();
+                self.refresh_selected_preview();
+                self.repack_project();
+                self.status_msg = "Restored original set colors.".to_string();
+            } else if let Some(remap) = apply_remap {
+                self.color_remap = remap;
+                self.refresh_selected_preview();
+                self.repack_project();
+                let new_n = self
+                    .packed
+                    .as_ref()
+                    .map(|p| p.unique_colors)
+                    .unwrap_or(self.reduce_target_colors);
+                self.status_msg = format!(
+                    "Reduced project colors from {} to {} by CIELAB similarity (non-destructive).",
+                    orig_count, new_n
+                );
             }
         }
 
@@ -867,6 +1088,7 @@ impl eframe::App for BrickForgeApp {
                 self.saved_profiles = FitProfile::load_all_profiles(&self.paths.profiles_dir);
                 self.selected_profile_idx = self.saved_profiles.len().saturating_sub(1);
                 self.fit_dirty = true;
+                self.save_ui_settings();
                 self.repack_project();
                 self.status_msg = format!(
                     "Saved & applied calibrated profile '{}'",
@@ -878,21 +1100,21 @@ impl eframe::App for BrickForgeApp {
         // --- TOP BAR ---
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.heading("BrickForge-RS");
-                ui.label(egui::RichText::new("Unlimited Educational • Snapmaker U1").weak());
+                ui.label(egui::RichText::new("Snapmaker U1").weak());
                 ui.separator();
 
                 ui.label("Set #:");
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.set_query)
-                        .desired_width(115.0)
-                        .hint_text("e.g. 10305 or EDU-001"),
+                    egui::TextEdit::singleline(&mut self.quick_set_num)
+                        .desired_width(110.0)
+                        .hint_text("e.g. 10305"),
                 );
                 if ui.button("Load Set").clicked()
                     || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
-                    let q = self.set_query.clone();
+                    let q = self.quick_set_num.clone();
                     self.load_set(&q);
                 }
                 if ui.button("Import List / Model...").clicked() {
@@ -920,10 +1142,54 @@ impl eframe::App for BrickForgeApp {
                 }
 
                 ui.separator();
-                ui.label(format!(
-                    "DB: {} sets • {} parts",
-                    self.stats.sets_count, self.stats.parts_count
-                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "DB: {} sets • {} parts",
+                        self.stats.sets_count, self.stats.parts_count
+                    ))
+                    .weak(),
+                );
+
+                // Right-aligned UI Font Preset selector + Lightbulb/Moon Theme icon at far right
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tip = match self.theme {
+                        StudioTheme::Light => "Switch to Dark Mode",
+                        StudioTheme::Dark => "Switch to Light Mode",
+                    };
+                    if theme_icon_button(ui, self.theme)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.theme = self.theme.toggle();
+                        apply_studio_theme(ctx, self.theme, self.font_preset);
+                        self.save_ui_settings();
+                    }
+
+                    let mut font_changed = false;
+                    egui::ComboBox::from_id_salt("ui_font_preset_combo")
+                        .width(190.0)
+                        .height(220.0)
+                        .selected_text(self.font_preset.label())
+                        .show_ui(ui, |ui| {
+                            for preset in FontPreset::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.font_preset,
+                                        preset,
+                                        preset.label(),
+                                    )
+                                    .changed()
+                                {
+                                    font_changed = true;
+                                }
+                            }
+                        });
+                    if font_changed {
+                        apply_studio_fonts(ctx, self.font_preset);
+                        apply_studio_theme(ctx, self.theme, self.font_preset);
+                        self.save_ui_settings();
+                    }
+                });
             });
 
             if let Some((stage, frac)) = &self.bg_progress {
@@ -939,215 +1205,392 @@ impl eframe::App for BrickForgeApp {
             });
         });
 
-        // --- LEFT SIDEBAR: FIT & CALIBRATION ---
-        egui::SidePanel::left("fit_panel")
-            .default_width(275.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Fit");
-                    ui.separator();
-
-                    // Saved Profile Dropdown + Calibrate button
-                    let mut profile_picked = None;
-                    egui::ComboBox::from_id_salt("fit_profile_combo")
-                        .width(245.0)
-                        .selected_text(&self.fit_profile.name)
-                        .show_ui(ui, |ui| {
-                            for (i, prof) in self.saved_profiles.iter().enumerate() {
-                                if ui
-                                    .selectable_value(&mut self.selected_profile_idx, i, &prof.name)
-                                    .changed()
-                                {
-                                    profile_picked = Some(prof.clone());
-                                }
-                            }
-                        });
-                    if let Some(p) = profile_picked {
-                        self.fit_profile = p;
-                        self.fit_dirty = true;
-                        self.repack_project();
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Calibrate (2-Step Wizard)").clicked() {
-                            self.calibration_wizard.open = true;
-                            self.calibration_wizard.step = 1;
-                        }
-                        if ui.button("Refit STL...").clicked() {
-                            if let Some(input) = rfd::FileDialog::new()
-                                .add_filter("STL Mesh", &["stl"])
-                                .pick_file()
-                            {
-                                self.refit_stl_path(&input);
-                            }
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("Tip: Drag & drop any .stl, .xml, .csv, or .ldr file onto this window")
-                            .weak()
-                            .size(11.0),
-                    );
-
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.show_profiles_section, "Profiles and fit codes");
-                    if self.show_profiles_section {
-                        let code = self.fit_profile.to_fit_code();
+        // --- COLLAPSIBLE RIGHT DRAWER: BRICKLO-STYLE FIT & CALIBRATION ---
+        if self.show_fit_pane {
+            let mut ui_settings_dirty = false;
+            egui::SidePanel::right("fit_panel")
+                .default_width(305.0)
+                .min_width(275.0)
+                .show(ctx, |ui| {
+                    let theme = self.theme;
+                    let defaults = self.default_fit_for_current_printer();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.button("Copy Fit Code").clicked() {
-                                ui.output_mut(|o| o.copied_text = code.clone());
-                                self.status_msg = format!("Copied fit code: {code}");
-                            }
-                            if ui.button("Save Profile").clicked() {
-                                if let Ok(p) = self.fit_profile.save_to_dir(&self.paths.profiles_dir) {
-                                    self.saved_profiles =
-                                        FitProfile::load_all_profiles(&self.paths.profiles_dir);
-                                    self.status_msg = format!("Saved profile -> {}", p.display());
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.fit_code_input)
-                                    .desired_width(155.0)
-                                    .hint_text("Paste BF1:..."),
+                            ui.heading("Fit & Calibration");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .button("Hide")
+                                        .on_hover_text("Collapse Fit & Calibration drawer")
+                                        .clicked()
+                                    {
+                                        self.show_fit_pane = false;
+                                        ui_settings_dirty = true;
+                                    }
+                                },
                             );
-                            if ui.button("Apply").clicked() {
-                                if let Some(p) = FitProfile::from_fit_code(&self.fit_code_input) {
-                                    self.fit_profile = p;
-                                    self.fit_dirty = true;
-                                    self.status_msg = "Applied imported fit code!".into();
-                                } else {
-                                    self.status_msg = "Invalid BF1 fit code.".into();
+                        });
+                        ui.add_space(4.0);
+
+                        // Profile Dropdown + Yellow LEGO-brick Calibrate CTA side by side
+                        let mut profile_picked = None;
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("fit_profile_combo")
+                                .width(172.0)
+                                .selected_text(&self.fit_profile.name)
+                                .show_ui(ui, |ui| {
+                                    for (i, prof) in self.saved_profiles.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_profile_idx,
+                                                i,
+                                                &prof.name,
+                                            )
+                                            .changed()
+                                        {
+                                            profile_picked = Some(prof.clone());
+                                        }
+                                    }
+                                });
+                            if yellow_calibrate_button(ui, "Calibrate")
+                                .on_hover_text(
+                                    "Open 2-Step Clutch Calibration Wizard (20 labeled coupons)",
+                                )
+                                .clicked()
+                            {
+                                self.calibration_wizard.open = true;
+                                self.calibration_wizard.step = 1;
+                            }
+                        });
+                        if let Some(p) = profile_picked {
+                            self.fit_profile = p;
+                            self.fit_dirty = true;
+                            ui_settings_dirty = true;
+                            self.repack_project();
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if chevron_button(ui, self.show_profiles_section).clicked()
+                                || ui.button("Profiles & Fit Codes").clicked()
+                            {
+                                self.show_profiles_section = !self.show_profiles_section;
+                                ui_settings_dirty = true;
+                            }
+                            if ui.button("Refit STL...").clicked() {
+                                if let Some(input) = rfd::FileDialog::new()
+                                    .add_filter("STL Mesh", &["stl"])
+                                    .pick_file()
+                                {
+                                    self.refit_stl_path(&input);
                                 }
                             }
                         });
-                    }
 
-                    ui.separator();
-                    let mut changed = false;
+                        if self.show_profiles_section {
+                            let code = self.fit_profile.to_fit_code();
+                            card_frame(theme).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy Fit Code").clicked() {
+                                        ui.output_mut(|o| o.copied_text = code.clone());
+                                        self.status_msg = format!("Copied fit code: {code}");
+                                    }
+                                    if ui.button("Save Profile").clicked() {
+                                        if let Ok(p) =
+                                            self.fit_profile.save_to_dir(&self.paths.profiles_dir)
+                                        {
+                                            self.saved_profiles = FitProfile::load_all_profiles(
+                                                &self.paths.profiles_dir,
+                                            );
+                                            self.status_msg =
+                                                format!("Saved profile -> {}", p.display());
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.fit_code_input)
+                                            .desired_width(165.0)
+                                            .hint_text("Paste BF1:..."),
+                                    );
+                                    if ui.button("Apply").clicked() {
+                                        if let Some(p) =
+                                            FitProfile::from_fit_code(&self.fit_code_input)
+                                        {
+                                            self.fit_profile = p;
+                                            self.fit_dirty = true;
+                                            ui_settings_dirty = true;
+                                            self.status_msg =
+                                                "Applied imported fit code!".into();
+                                        } else {
+                                            self.status_msg = "Invalid BF1 fit code.".into();
+                                        }
+                                    }
+                                });
+                            });
+                        }
 
-                    // Print Scale (- 100% +) — triggers live plate repack!
-                    let mut repack_needed = false;
-                    ui.horizontal(|ui| {
-                        ui.strong("Print scale:");
-                        if ui.button("-").clicked() {
-                            self.fit_profile.print_scale_percent =
-                                (self.fit_profile.print_scale_percent - 25.0).max(50.0);
-                            changed = true;
-                            repack_needed = true;
-                        }
-                        ui.label(format!("{:.0}%", self.fit_profile.print_scale_percent));
-                        if ui.button("+").clicked() {
-                            self.fit_profile.print_scale_percent =
-                                (self.fit_profile.print_scale_percent + 25.0).min(1000.0);
-                            changed = true;
-                            repack_needed = true;
-                        }
-                        if self.fit_profile.print_scale_percent != 100.0 && ui.button("100%").clicked() {
-                            self.fit_profile.print_scale_percent = 100.0;
-                            changed = true;
-                            repack_needed = true;
-                        }
-                    });
-                    let scale_slider = ui.add(
-                        egui::Slider::new(&mut self.fit_profile.print_scale_percent, 50.0..=1000.0)
+                        ui.add_space(4.0);
+                        ui.separator();
+                        let mut changed = false;
+
+                        // Print Scale (- 100% +) — triggers live plate repack
+                        let mut repack_needed = false;
+                        ui.horizontal(|ui| {
+                            ui.strong("Print scale");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("+").clicked() {
+                                        self.fit_profile.print_scale_percent =
+                                            (self.fit_profile.print_scale_percent + 25.0)
+                                                .min(1000.0);
+                                        changed = true;
+                                        repack_needed = true;
+                                    }
+                                    ui.strong(format!(
+                                        "{:.0}%",
+                                        self.fit_profile.print_scale_percent
+                                    ));
+                                    if ui.small_button("−").clicked() {
+                                        self.fit_profile.print_scale_percent =
+                                            (self.fit_profile.print_scale_percent - 25.0)
+                                                .max(50.0);
+                                        changed = true;
+                                        repack_needed = true;
+                                    }
+                                    if (self.fit_profile.print_scale_percent - 100.0).abs() > 0.1
+                                        && ui
+                                            .small_button("↺")
+                                            .on_hover_text("Reset scale to 100%")
+                                            .clicked()
+                                    {
+                                        self.fit_profile.print_scale_percent = 100.0;
+                                        changed = true;
+                                        repack_needed = true;
+                                    }
+                                },
+                            );
+                        });
+                        let scale_slider = ui.add(
+                            egui::Slider::new(
+                                &mut self.fit_profile.print_scale_percent,
+                                50.0..=1000.0,
+                            )
                             .show_value(false)
                             .step_by(5.0),
-                    );
-                    if scale_slider.changed() {
-                        changed = true;
-                    }
-                    if scale_slider.drag_stopped() || scale_slider.lost_focus() {
-                        repack_needed = true;
-                    }
-
-                    ui.separator();
-                    ui.checkbox(&mut self.show_manual_fit, "Adjust by hand (13 zones)");
-                    if self.show_manual_fit {
-                        ui.strong("Studs (mm)");
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.fit_profile.stud_offset_mm, -0.25..=0.25).text("Studs"))
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.fit_profile.underside_tube_offset_mm, -0.25..=0.25)
-                                    .text("Underside tubes"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.fit_profile.inner_wall_offset_mm, -0.25..=0.25)
-                                    .text("Inner walls"),
-                            )
-                            .changed();
-
-                        ui.add_space(4.0);
-                        ui.strong("Technic (mm)");
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.fit_profile.technic_axle_offset_mm, -0.25..=0.25).text("Axles"))
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.fit_profile.technic_axle_hole_offset_mm, -0.25..=0.25)
-                                    .text("Axle holes"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.fit_profile.technic_pin_offset_mm, -0.25..=0.25).text("Pins"))
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.fit_profile.technic_pin_hole_offset_mm, -0.25..=0.25)
-                                    .text("Pin holes"),
-                            )
-                            .changed();
-
-                        ui.add_space(4.0);
-                        ui.checkbox(&mut self.show_advanced_fit, "Advanced (walls, bars, clips, chamfer)");
-                        if self.show_advanced_fit {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.fit_profile.outer_wall_offset_mm, -0.25..=0.25)
-                                        .text("Outer walls"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(egui::Slider::new(&mut self.fit_profile.bar_offset_mm, -0.25..=0.25).text("Bars"))
-                                .changed();
-                            changed |= ui
-                                .add(egui::Slider::new(&mut self.fit_profile.clip_offset_mm, -0.25..=0.25).text("Clips"))
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.fit_profile.ball_joint_offset_mm, -0.25..=0.25)
-                                        .text("Ball joints"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(egui::Slider::new(&mut self.fit_profile.hinge_offset_mm, -0.25..=0.25).text("Hinges"))
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.fit_profile.elephant_foot_chamfer_mm, 0.0..=0.5)
-                                        .text("Elephant foot"),
-                                )
-                                .changed();
+                        );
+                        if scale_slider.changed() {
+                            changed = true;
                         }
-                    }
+                        if scale_slider.drag_stopped() || scale_slider.lost_focus() {
+                            repack_needed = true;
+                            ui_settings_dirty = true;
+                        }
 
-                    if changed {
-                        self.fit_dirty = true;
-                    }
-                    if repack_needed {
-                        self.repack_project();
-                    }
+                        ui.add_space(4.0);
+                        ui.separator();
+
+                        // Bricklo-style Adjust by hand toggle switch + subtitle
+                        ui.horizontal_top(|ui| {
+                            if toggle_switch(ui, &mut self.show_manual_fit).changed() {
+                                ui_settings_dirty = true;
+                            }
+                            ui.vertical(|ui| {
+                                ui.strong("Adjust by hand");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "13 settings for studs, tubes, walls, axles, pins, bars, clips, ball joints and hinges.",
+                                    )
+                                    .weak()
+                                    .size(11.5),
+                                );
+                            });
+                        });
+
+                        if self.show_manual_fit {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            section_header(ui, theme, "STUDS");
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Studs",
+                                zone_color32(FitZone::Stud),
+                                &mut self.fit_profile.stud_offset_mm,
+                                defaults.stud_offset_mm,
+                                -0.25..=0.25,
+                            );
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Underside tubes",
+                                zone_color32(FitZone::UndersideTube),
+                                &mut self.fit_profile.underside_tube_offset_mm,
+                                defaults.underside_tube_offset_mm,
+                                -0.25..=0.25,
+                            );
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Inner walls",
+                                zone_color32(FitZone::InnerWall),
+                                &mut self.fit_profile.inner_wall_offset_mm,
+                                defaults.inner_wall_offset_mm,
+                                -0.25..=0.25,
+                            );
+
+                            ui.separator();
+                            section_header(ui, theme, "AXLES AND PINS");
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Axles",
+                                zone_color32(FitZone::TechnicAxle),
+                                &mut self.fit_profile.technic_axle_offset_mm,
+                                defaults.technic_axle_offset_mm,
+                                -0.25..=0.25,
+                            );
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Axle holes",
+                                zone_color32(FitZone::TechnicAxleHole),
+                                &mut self.fit_profile.technic_axle_hole_offset_mm,
+                                defaults.technic_axle_hole_offset_mm,
+                                -0.25..=0.25,
+                            );
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Pins",
+                                zone_color32(FitZone::TechnicPin),
+                                &mut self.fit_profile.technic_pin_offset_mm,
+                                defaults.technic_pin_offset_mm,
+                                -0.25..=0.25,
+                            );
+                            changed |= fit_zone_slider(
+                                ui,
+                                theme,
+                                "Pin holes",
+                                zone_color32(FitZone::TechnicPinHole),
+                                &mut self.fit_profile.technic_pin_hole_offset_mm,
+                                defaults.technic_pin_hole_offset_mm,
+                                -0.25..=0.25,
+                            );
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.horizontal_top(|ui| {
+                                if toggle_switch(ui, &mut self.show_advanced_fit).changed() {
+                                    ui_settings_dirty = true;
+                                }
+                                ui.vertical(|ui| {
+                                    ui.strong("Advanced");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Walls, bars, clips, ball joints, hinges and elephant's foot.",
+                                        )
+                                        .weak()
+                                        .size(11.5),
+                                    );
+                                });
+                            });
+
+                            if self.show_advanced_fit {
+                                ui.add_space(4.0);
+                                changed |= fit_zone_slider(
+                                    ui,
+                                    theme,
+                                    "Outer walls",
+                                    zone_color32(FitZone::OuterWall),
+                                    &mut self.fit_profile.outer_wall_offset_mm,
+                                    defaults.outer_wall_offset_mm,
+                                    -0.25..=0.25,
+                                );
+                                changed |= fit_zone_slider(
+                                    ui,
+                                    theme,
+                                    "Bars",
+                                    zone_color32(FitZone::Bar),
+                                    &mut self.fit_profile.bar_offset_mm,
+                                    defaults.bar_offset_mm,
+                                    -0.25..=0.25,
+                                );
+                                changed |= fit_zone_slider(
+                                    ui,
+                                    theme,
+                                    "Clips",
+                                    zone_color32(FitZone::Clip),
+                                    &mut self.fit_profile.clip_offset_mm,
+                                    defaults.clip_offset_mm,
+                                    -0.25..=0.25,
+                                );
+                                changed |= fit_zone_slider(
+                                    ui,
+                                    theme,
+                                    "Ball joints",
+                                    zone_color32(FitZone::BallJoint),
+                                    &mut self.fit_profile.ball_joint_offset_mm,
+                                    defaults.ball_joint_offset_mm,
+                                    -0.25..=0.25,
+                                );
+                                changed |= fit_zone_slider(
+                                    ui,
+                                    theme,
+                                    "Hinges",
+                                    zone_color32(FitZone::Hinge),
+                                    &mut self.fit_profile.hinge_offset_mm,
+                                    defaults.hinge_offset_mm,
+                                    -0.25..=0.25,
+                                );
+                                changed |= fit_zone_slider(
+                                    ui,
+                                    theme,
+                                    "Elephant's foot",
+                                    egui::Color32::from_rgb(130, 145, 165),
+                                    &mut self.fit_profile.elephant_foot_chamfer_mm,
+                                    defaults.elephant_foot_chamfer_mm,
+                                    0.0..=0.5,
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            if ui
+                                .button("↺ Reset all to defaults")
+                                .on_hover_text(
+                                    "Reset all 13 fit zones & scale to the printer's default profile",
+                                )
+                                .clicked()
+                            {
+                                self.fit_profile = defaults;
+                                changed = true;
+                                repack_needed = true;
+                                self.status_msg =
+                                    "Reset all fit settings to printer defaults.".into();
+                            }
+                        }
+
+                        if changed {
+                            self.fit_dirty = true;
+                            ui_settings_dirty = true;
+                        }
+                        if repack_needed {
+                            self.repack_project();
+                        }
+                    });
                 });
-            });
+            if ui_settings_dirty {
+                self.save_ui_settings();
+            }
+        }
 
-        // --- MIDDLE PANEL: COLOR TRAYS / SETS DB / PART PICKER ---
+        // --- LEFT PANEL: COLOR TRAYS / SETS DB / PART PICKER ---
         egui::SidePanel::left("catalog_panel")
-            .default_width(325.0)
+            .default_width(400.0)
+            .min_width(330.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.left_tab, LeftTab::ColorTrays, "Color Trays");
@@ -1209,24 +1652,54 @@ impl eframe::App for BrickForgeApp {
                                     indices.iter().any(|&i| self.queue[i].enabled);
                                 let is_collapsed = self.collapsed_trays.contains(&color_id);
 
-                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                card_frame(self.theme).show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let toggle_lbl = if is_collapsed { "[+]" } else { "[-]" };
-                                        if ui.small_button(toggle_lbl).clicked() {
+                                        if chevron_button(ui, !is_collapsed)
+                                            .on_hover_text(if is_collapsed {
+                                                "Expand color tray"
+                                            } else {
+                                                "Collapse color tray"
+                                            })
+                                            .clicked()
+                                        {
                                             if is_collapsed {
                                                 self.collapsed_trays.remove(&color_id);
                                             } else {
                                                 self.collapsed_trays.insert(color_id);
                                             }
                                         }
-                                        ui.colored_label(accent, "■");
+                                        let (swatch_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(14.0, 14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            swatch_rect,
+                                            egui::Rounding::same(3.0),
+                                            accent,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            swatch_rect,
+                                            egui::Rounding::same(3.0),
+                                            egui::Stroke::new(
+                                                1.0_f32,
+                                                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                                            ),
+                                        );
+                                        let remapped_to = self
+                                            .color_remap
+                                            .get(&color_id)
+                                            .filter(|c| c.id != color_id)
+                                            .map(|c| c.name.clone());
+                                        let tray_title = match remapped_to {
+                                            Some(ref target_name) => format!(
+                                                "{color_name} → {target_name} · {total_qty} pcs"
+                                            ),
+                                            None => format!("{color_name} · {total_qty} pcs"),
+                                        };
                                         if ui
                                             .selectable_label(
                                                 false,
-                                                egui::RichText::new(format!(
-                                                    "{color_name} · {total_qty} pcs"
-                                                ))
-                                                .strong(),
+                                                egui::RichText::new(tray_title).strong(),
                                             )
                                             .clicked()
                                         {
@@ -1260,13 +1733,29 @@ impl eframe::App for BrickForgeApp {
                                                     changed = true;
                                                 }
                                                 let selected = self.selected_queue_idx == Some(i);
-                                                let label = format!(
-                                                    "{} {}{}",
-                                                    item.part_num,
-                                                    item.part_name,
-                                                    if item.has_geometry { "" } else { " (no 3D)" }
-                                                );
-                                                if ui.selectable_label(selected, label).clicked() {
+                                                let missing_red = match self.theme {
+                                                    StudioTheme::Light => {
+                                                        egui::Color32::from_rgb(205, 42, 42)
+                                                    }
+                                                    StudioTheme::Dark => {
+                                                        egui::Color32::from_rgb(255, 105, 105)
+                                                    }
+                                                };
+                                                let label_text = if item.has_geometry {
+                                                    egui::RichText::new(format!(
+                                                        "{} {}",
+                                                        item.part_num, item.part_name
+                                                    ))
+                                                } else {
+                                                    egui::RichText::new(format!(
+                                                        "{} {} [No 3D]",
+                                                        item.part_num, item.part_name
+                                                    ))
+                                                    .color(missing_red)
+                                                    .strong()
+                                                };
+                                                if ui.selectable_label(selected, label_text).clicked()
+                                                {
                                                     clicked_idx = Some(i);
                                                 }
                                                 ui.with_layout(
@@ -1320,14 +1809,14 @@ impl eframe::App for BrickForgeApp {
                             }
                         });
 
-                        // Filter & Sort row (browse all sets without relying on search)
-                        ui.horizontal_wrapped(|ui| {
+                        // Filter & Sort row (clean aligned horizontal row)
+                        ui.horizontal(|ui| {
                             let year_lbl = self
                                 .set_year_filter
                                 .map(|y| y.to_string())
                                 .unwrap_or_else(|| "All years".to_string());
                             egui::ComboBox::from_id_salt("sets_year_filter")
-                                .width(82.0)
+                                .width(92.0)
                                 .selected_text(year_lbl)
                                 .show_ui(ui, |ui| {
                                     if ui
@@ -1351,7 +1840,7 @@ impl eframe::App for BrickForgeApp {
                                 });
 
                             egui::ComboBox::from_id_salt("sets_size_filter")
-                                .width(110.0)
+                                .width(126.0)
                                 .selected_text(self.set_size_filter.label())
                                 .show_ui(ui, |ui| {
                                     for f in SetSizeFilter::ALL {
@@ -1365,7 +1854,7 @@ impl eframe::App for BrickForgeApp {
                                 });
 
                             egui::ComboBox::from_id_salt("sets_sort_order")
-                                .width(100.0)
+                                .width(114.0)
                                 .selected_text(self.set_sort.label())
                                 .show_ui(ui, |ui| {
                                     for s in SetSortOrder::ALL {
@@ -1399,7 +1888,7 @@ impl eframe::App for BrickForgeApp {
                         let mut page_changed = false;
                         ui.horizontal(|ui| {
                             if ui
-                                .add_enabled(self.set_page > 0, egui::Button::new("◀ Prev"))
+                                .add_enabled(self.set_page > 0, egui::Button::new("< Prev"))
                                 .clicked()
                             {
                                 self.set_page = self.set_page.saturating_sub(1);
@@ -1412,12 +1901,12 @@ impl eframe::App for BrickForgeApp {
                                     total_pages,
                                     self.set_total_matches
                                 ))
-                                .size(11.5),
+                                .size(12.0),
                             );
                             if ui
                                 .add_enabled(
                                     self.set_page + 1 < total_pages,
-                                    egui::Button::new("Next ▶"),
+                                    egui::Button::new("Next >"),
                                 )
                                 .clicked()
                             {
@@ -1432,24 +1921,126 @@ impl eframe::App for BrickForgeApp {
                         ui.separator();
                         let mut to_load = None;
                         let mut to_manual = None;
+                        let theme = self.theme;
+                        let results_snapshot = self.set_results.clone();
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for s in &self.set_results {
-                                ui.horizontal(|ui| {
-                                    if ui.button("Load").clicked() {
-                                        to_load = Some(s.set_num.clone());
+                            let avail_w = ui.available_width().max(280.0);
+                            let cols = if avail_w >= 330.0 { 2 } else { 1 };
+                            let card_w = ((avail_w - 10.0 * (cols as f32 - 1.0)) / cols as f32)
+                                .max(140.0);
+
+                            for row_chunk in results_snapshot.chunks(cols) {
+                                ui.horizontal_top(|ui| {
+                                    for s in row_chunk {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(card_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                card_frame(theme).show(ui, |ui| {
+                                                    ui.set_min_width(card_w - 22.0);
+                                                    // Thumbnail preview box
+                                                    let thumb_h = 84.0;
+                                                    let thumb_w = (card_w - 24.0).max(80.0);
+                                                    let thumb_bg = egui::Color32::WHITE;
+                                                    egui::Frame::none()
+                                                        .fill(thumb_bg)
+                                                        .rounding(egui::Rounding::same(6.0))
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            egui::Color32::from_rgb(228, 232, 240),
+                                                        ))
+                                                        .show(ui, |ui| {
+                                                            let (rect, _) = ui.allocate_exact_size(
+                                                                egui::vec2(thumb_w, thumb_h),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            if let Some(tex) = self
+                                                                .thumbs
+                                                                .get_or_fetch(
+                                                                    &s.set_num,
+                                                                    s.img_url.as_deref(),
+                                                                )
+                                                            {
+                                                                let tsz = tex.size_vec2();
+                                                                let scale = (rect.width()
+                                                                    / tsz.x.max(1.0))
+                                                                    .min(
+                                                                        rect.height()
+                                                                            / tsz.y.max(1.0),
+                                                                    );
+                                                                let draw_sz = tsz * scale * 0.92;
+                                                                let draw_rect =
+                                                                    egui::Rect::from_center_size(
+                                                                        rect.center(),
+                                                                        draw_sz,
+                                                                    );
+                                                                ui.painter().image(
+                                                                    tex.id(),
+                                                                    draw_rect,
+                                                                    egui::Rect::from_min_max(
+                                                                        egui::pos2(0.0, 0.0),
+                                                                        egui::pos2(1.0, 1.0),
+                                                                    ),
+                                                                    egui::Color32::WHITE,
+                                                                );
+                                                            } else {
+                                                                ui.painter().text(
+                                                                    rect.center(),
+                                                                    egui::Align2::CENTER_CENTER,
+                                                                    &s.set_num,
+                                                                    egui::FontId::proportional(13.0),
+                                                                    egui::Color32::from_gray(145),
+                                                                );
+                                                            }
+                                                        });
+
+                                                    ui.add_space(4.0);
+                                                    let short_name = if s.name.chars().count() > 28 {
+                                                        format!(
+                                                            "{}…",
+                                                            s.name
+                                                                .chars()
+                                                                .take(27)
+                                                                .collect::<String>()
+                                                        )
+                                                    } else {
+                                                        s.name.clone()
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(short_name)
+                                                            .strong()
+                                                            .size(12.5),
+                                                    )
+                                                    .on_hover_text(&s.name);
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} · {} · {} pcs",
+                                                            s.set_num, s.year, s.num_parts
+                                                        ))
+                                                        .weak()
+                                                        .size(11.0),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        if ui.button("Load").clicked() {
+                                                            to_load = Some(s.set_num.clone());
+                                                        }
+                                                        if ui
+                                                            .small_button("Manual")
+                                                            .on_hover_text(
+                                                                "View embedded build instructions",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            to_manual = Some(s.set_num.clone());
+                                                        }
+                                                    });
+                                                });
+                                            },
+                                        );
                                     }
-                                    if ui
-                                        .small_button("Manual")
-                                        .on_hover_text("View/open build instructions for this set")
-                                        .clicked()
-                                    {
-                                        to_manual = Some(s.set_num.clone());
-                                    }
-                                    ui.label(format!(
-                                        "{} ({}) — {} [{} pcs]",
-                                        s.set_num, s.year, s.name, s.num_parts
-                                    ));
                                 });
+                                ui.add_space(6.0);
                             }
                         });
                         if let Some(sn) = to_load {
@@ -1535,111 +2126,208 @@ impl eframe::App for BrickForgeApp {
                 }
             });
 
-        // --- MAIN RIGHT PANE: 6-BADGE SET BANNER + 3D VIEWPORT ---
+        // --- MAIN RIGHT PANE: SET HERO BANNER + 3D VIEWPORT / EMBEDDED INSTRUCTIONS ---
         egui::CentralPanel::default().show(ctx, |ui| {
-            // Set Banner: Title + 6 stat badges
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(&self.project_title);
-            });
-            if let Some(p) = &self.packed {
-                ui.horizontal_wrapped(|ui| {
-                    stat_badge(ui, &format!("{} pieces", p.total_parts));
-                    stat_badge(ui, &format!("{} colors", p.unique_colors));
-                    stat_badge(ui, &format!("{} plates", p.plates.len()));
-                    stat_badge(ui, &format!("{:.1} g PLA", p.total_filament_g));
-                    stat_badge(ui, &format!("~{:.0} min", p.total_print_minutes));
-                    stat_badge(ui, &format!("{:.0}% scale", self.fit_profile.print_scale_percent));
-                });
-            }
-            ui.add_space(4.0);
+            let theme = self.theme;
+            // Bricklo-style Set Hero Card
+            card_frame(theme).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    // Live Set Thumbnail
+                    if let Some(sn) = self.current_set_num.clone() {
+                        let url = self.current_set_img_url.clone();
+                        egui::Frame::none()
+                            .fill(egui::Color32::WHITE)
+                            .rounding(egui::Rounding::same(8.0))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(220, 226, 236),
+                            ))
+                            .show(ui, |ui| {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(78.0, 78.0),
+                                    egui::Sense::hover(),
+                                );
+                                if let Some(tex) = self.thumbs.get_or_fetch(&sn, url.as_deref()) {
+                                    let tsz = tex.size_vec2();
+                                    let scale = (rect.width() / tsz.x.max(1.0))
+                                        .min(rect.height() / tsz.y.max(1.0));
+                                    let draw_sz = tsz * scale * 0.92;
+                                    let draw_rect =
+                                        egui::Rect::from_center_size(rect.center(), draw_sz);
+                                    ui.painter().image(
+                                        tex.id(),
+                                        draw_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &sn,
+                                        egui::FontId::proportional(13.0),
+                                        egui::Color32::from_gray(135),
+                                    );
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
 
-            // Printer + Packing Mode + Export Actions
-            ui.horizontal_wrapped(|ui| {
-                let mut printer_changed = false;
-                let selected_printer_name =
-                    self.printers[self.selected_printer_idx].display_name.clone();
-                egui::ComboBox::from_id_salt("banner_printer_combo")
-                    .selected_text(selected_printer_name)
-                    .show_ui(ui, |ui| {
-                        for (i, p) in self.printers.iter().enumerate() {
-                            if ui
-                                .selectable_value(&mut self.selected_printer_idx, i, &p.display_name)
-                                .changed()
-                            {
-                                printer_changed = true;
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(&self.project_title)
+                                .strong()
+                                .size(18.0),
+                        );
+                        ui.add_space(4.0);
+                        if let Some(p) = &self.packed {
+                            let orig_c = self.original_enabled_color_counts().len();
+                            let colors_label = if !self.color_remap.is_empty() && orig_c > p.unique_colors {
+                                format!("{} colors (from {})", p.unique_colors, orig_c)
+                            } else {
+                                format!("{} colors", p.unique_colors)
+                            };
+                            let mut toggle_colors = false;
+                            let mut toggle_fit = false;
+                            ui.horizontal_wrapped(|ui| {
+                                stat_pill(ui, theme, &format!("{} pieces", p.total_parts));
+                                if clickable_stat_pill(
+                                    ui,
+                                    theme,
+                                    &colors_label,
+                                    !self.color_remap.is_empty() || self.show_colors_panel,
+                                )
+                                .on_hover_text(
+                                    "Click to view active colors or reduce colors by similarity",
+                                )
+                                .clicked()
+                                {
+                                    toggle_colors = true;
+                                }
+                                stat_pill(ui, theme, &format!("{} plates", p.plates.len()));
+                                stat_pill(ui, theme, &format!("{:.1} g PLA", p.total_filament_g));
+                                stat_pill(ui, theme, &format!("~{:.0} min", p.total_print_minutes));
+                                if clickable_stat_pill(
+                                    ui,
+                                    theme,
+                                    &format!("Fit & Scale ({:.0}%)", self.fit_profile.print_scale_percent),
+                                    self.show_fit_pane,
+                                )
+                                .on_hover_text(format!(
+                                    "Toggle Fit & Calibration drawer (Active: {})",
+                                    self.fit_profile.name
+                                ))
+                                .clicked()
+                                {
+                                    toggle_fit = true;
+                                }
+                            });
+                            if toggle_colors {
+                                self.show_colors_panel = !self.show_colors_panel;
+                            }
+                            if toggle_fit {
+                                self.show_fit_pane = !self.show_fit_pane;
+                                self.save_ui_settings();
                             }
                         }
-                    });
-                if printer_changed {
-                    self.repack_project();
-                }
+                        ui.add_space(6.0);
 
-                let mode_label = match self.packing_mode {
-                    ColorPackingMode::MultiToolhead => "4-Toolhead Multi-Color (U1)",
-                    ColorPackingMode::SingleColorPerPlate => "1 Color / Plate",
-                    ColorPackingMode::CombinedSingleExtruder => "Combined (T1)",
-                };
-                egui::ComboBox::from_id_salt("banner_mode_combo")
-                    .selected_text(mode_label)
-                    .show_ui(ui, |ui| {
-                        let mut changed = false;
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.packing_mode,
-                                ColorPackingMode::MultiToolhead,
-                                "4-Toolhead Multi-Color (U1)",
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.packing_mode,
-                                ColorPackingMode::SingleColorPerPlate,
-                                "1 Color / Plate",
-                            )
-                            .changed();
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.packing_mode,
-                                ColorPackingMode::CombinedSingleExtruder,
-                                "Combined (T1)",
-                            )
-                            .changed();
-                        if changed {
-                            self.repack_project();
-                        }
-                    });
+                        // Printer + Packing Mode + Primary Export Actions
+                        ui.horizontal_wrapped(|ui| {
+                            let mut printer_changed = false;
+                            let selected_printer_name =
+                                self.printers[self.selected_printer_idx].display_name.clone();
+                            egui::ComboBox::from_id_salt("banner_printer_combo")
+                                .selected_text(selected_printer_name)
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in self.printers.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_printer_idx,
+                                                i,
+                                                &p.display_name,
+                                            )
+                                            .changed()
+                                        {
+                                            printer_changed = true;
+                                        }
+                                    }
+                                });
+                            if printer_changed {
+                                self.repack_project();
+                            }
 
-                ui.separator();
-                let open_label = if self.orca_found {
-                    "Open in Snapmaker Orca"
-                } else {
-                    "Export & Open Slicer"
-                };
-                if ui.button(open_label).clicked() {
-                    self.export_3mf(true);
-                }
-                if ui.button("Download .3mf").clicked() {
-                    self.export_3mf(false);
-                }
-                if ui.button("Download STL .zip").clicked() {
-                    self.export_stl_bundle();
-                }
-                if let Some(sn) = self.current_set_num.clone() {
-                    if !sn.eq_ignore_ascii_case("EDU-001") {
-                        ui.separator();
-                        if ui
-                            .button("Build Instructions")
-                            .on_hover_text("Open official LEGO PDF booklets & Rebrickable links")
-                            .clicked()
-                        {
-                            self.open_instructions_for(&sn);
-                        }
-                    }
-                }
+                            let mode_label = match self.packing_mode {
+                                ColorPackingMode::MultiToolhead => "4-Toolhead Multi-Color (U1)",
+                                ColorPackingMode::SingleColorPerPlate => "1 Color / Plate",
+                                ColorPackingMode::CombinedSingleExtruder => "Combined (T1)",
+                            };
+                            egui::ComboBox::from_id_salt("banner_mode_combo")
+                                .selected_text(mode_label)
+                                .show_ui(ui, |ui| {
+                                    let mut changed = false;
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.packing_mode,
+                                            ColorPackingMode::MultiToolhead,
+                                            "4-Toolhead Multi-Color (U1)",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.packing_mode,
+                                            ColorPackingMode::SingleColorPerPlate,
+                                            "1 Color / Plate",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.packing_mode,
+                                            ColorPackingMode::CombinedSingleExtruder,
+                                            "Combined (T1)",
+                                        )
+                                        .changed();
+                                    if changed {
+                                        self.repack_project();
+                                    }
+                                });
+
+                            ui.separator();
+                            let open_label = if self.orca_found {
+                                "Open in Snapmaker Orca"
+                            } else {
+                                "Export & Open Slicer"
+                            };
+                            if primary_cta_button(ui, open_label).clicked() {
+                                self.export_3mf(true);
+                            }
+                            if ui.button("Download .3mf").clicked() {
+                                self.export_3mf(false);
+                            }
+                            if ui.button("STL .zip").clicked() {
+                                self.export_stl_bundle();
+                            }
+                            if let Some(sn) = self.current_set_num.clone() {
+                                if !sn.eq_ignore_ascii_case("EDU-001") {
+                                    if ui
+                                        .button("Build Instructions")
+                                        .on_hover_text("View official PDF instructions embedded in the app")
+                                        .clicked()
+                                    {
+                                        self.open_instructions_for(&sn);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
             });
-            ui.separator();
+            ui.add_space(6.0);
 
-            // View Mode Tabs (dedicated row so resizing never overlaps part/plate metadata)
+            // View Mode Tabs (including embedded Build Instructions tab)
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.view_mode, ViewMode::FitZones, "Fit zones");
                 ui.selectable_value(&mut self.view_mode, ViewMode::PartColor, "Part color");
@@ -1648,7 +2336,39 @@ impl eframe::App for BrickForgeApp {
                     ViewMode::PlateLayout,
                     "U1 Plate Layout",
                 );
+                let instr_clicked = ui
+                    .selectable_value(
+                        &mut self.view_mode,
+                        ViewMode::Instructions,
+                        "Build Instructions",
+                    )
+                    .clicked();
+                if instr_clicked {
+                    if let Some(sn) = self.current_set_num.clone() {
+                        if !sn.eq_ignore_ascii_case("EDU-001") {
+                            self.pdf_viewer.load_for_set(&sn);
+                        }
+                    }
+                }
             });
+            ui.separator();
+
+            if self.view_mode == ViewMode::Instructions {
+                if self.pdf_viewer.popped_out {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label("Build Instructions are currently popped out in a floating window.");
+                            ui.add_space(8.0);
+                            if ui.button("Dock Back Here").clicked() {
+                                self.pdf_viewer.popped_out = false;
+                            }
+                        });
+                    });
+                } else {
+                    self.pdf_viewer.show_ui(ui, theme, &open_external_target);
+                }
+                return;
+            }
 
             // Active Part Info OR Plate Selector (dedicated wrapping row)
             ui.horizontal_wrapped(|ui| {
@@ -1788,21 +2508,6 @@ fn open_external_target(target: &str) {
     {
         let _ = std::process::Command::new("xdg-open").arg(target).spawn();
     }
-}
-
-fn stat_badge(ui: &mut egui::Ui, text: &str) {
-    egui::Frame::none()
-        .fill(egui::Color32::from_rgb(38, 46, 62))
-        .rounding(4.0)
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .strong()
-                    .size(12.0)
-                    .color(egui::Color32::from_rgb(240, 245, 252)),
-            );
-        });
 }
 
 fn main() -> eframe::Result<()> {

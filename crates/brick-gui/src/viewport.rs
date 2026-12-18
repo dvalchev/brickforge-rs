@@ -7,6 +7,7 @@ pub enum ViewMode {
     FitZones,
     PartColor,
     PlateLayout,
+    Instructions,
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +147,7 @@ pub fn draw_mesh_viewport(
 
         let base_rgb = match mode {
             ViewMode::FitZones => tri.zone.debug_rgb(),
-            ViewMode::PartColor | ViewMode::PlateLayout => part_rgb,
+            ViewMode::PartColor | ViewMode::PlateLayout | ViewMode::Instructions => part_rgb,
         };
 
         let sx0 = cx + a.x * scale;
