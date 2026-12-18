@@ -1589,8 +1589,8 @@ impl eframe::App for BrickForgeApp {
 
         // --- LEFT PANEL: COLOR TRAYS / SETS DB / PART PICKER ---
         egui::SidePanel::left("catalog_panel")
-            .default_width(400.0)
-            .min_width(330.0)
+            .default_width(380.0)
+            .min_width(280.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.left_tab, LeftTab::ColorTrays, "Color Trays");
@@ -2129,8 +2129,16 @@ impl eframe::App for BrickForgeApp {
         // --- MAIN RIGHT PANE: SET HERO BANNER + 3D VIEWPORT / EMBEDDED INSTRUCTIONS ---
         egui::CentralPanel::default().show(ctx, |ui| {
             let theme = self.theme;
+            let central_w = ui.available_width().max(200.0);
+            ui.set_max_width(central_w);
+
             // Bricklo-style Set Hero Card
             card_frame(theme).show(ui, |ui| {
+                let card_inner_w = ui.available_width().max(180.0);
+                ui.set_max_width(card_inner_w);
+                let thumb_side = if card_inner_w < 460.0 { 58.0 } else { 74.0 };
+                let has_thumb = self.current_set_num.is_some();
+
                 ui.horizontal_top(|ui| {
                     // Live Set Thumbnail
                     if let Some(sn) = self.current_set_num.clone() {
@@ -2144,7 +2152,7 @@ impl eframe::App for BrickForgeApp {
                             ))
                             .show(ui, |ui| {
                                 let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(78.0, 78.0),
+                                    egui::vec2(thumb_side, thumb_side),
                                     egui::Sense::hover(),
                                 );
                                 if let Some(tex) = self.thumbs.get_or_fetch(&sn, url.as_deref()) {
@@ -2168,7 +2176,7 @@ impl eframe::App for BrickForgeApp {
                                         rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         &sn,
-                                        egui::FontId::proportional(13.0),
+                                        egui::FontId::proportional(12.5),
                                         egui::Color32::from_gray(135),
                                     );
                                 }
@@ -2176,11 +2184,20 @@ impl eframe::App for BrickForgeApp {
                         ui.add_space(6.0);
                     }
 
+                    let title_col_w = if has_thumb {
+                        (card_inner_w - thumb_side - 18.0).max(120.0)
+                    } else {
+                        card_inner_w
+                    };
                     ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&self.project_title)
-                                .strong()
-                                .size(18.0),
+                        ui.set_max_width(title_col_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&self.project_title)
+                                    .strong()
+                                    .size(if card_inner_w < 460.0 { 16.0 } else { 18.0 }),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(4.0);
                         if let Some(p) = &self.packed {
@@ -2193,6 +2210,7 @@ impl eframe::App for BrickForgeApp {
                             let mut toggle_colors = false;
                             let mut toggle_fit = false;
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
                                 stat_pill(ui, theme, &format!("{} pieces", p.total_parts));
                                 if clickable_stat_pill(
                                     ui,
@@ -2233,96 +2251,100 @@ impl eframe::App for BrickForgeApp {
                                 self.save_ui_settings();
                             }
                         }
-                        ui.add_space(6.0);
+                    });
+                });
 
-                        // Printer + Packing Mode + Primary Export Actions
-                        ui.horizontal_wrapped(|ui| {
-                            let mut printer_changed = false;
-                            let selected_printer_name =
-                                self.printers[self.selected_printer_idx].display_name.clone();
-                            egui::ComboBox::from_id_salt("banner_printer_combo")
-                                .selected_text(selected_printer_name)
-                                .show_ui(ui, |ui| {
-                                    for (i, p) in self.printers.iter().enumerate() {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.selected_printer_idx,
-                                                i,
-                                                &p.display_name,
-                                            )
-                                            .changed()
-                                        {
-                                            printer_changed = true;
-                                        }
-                                    }
-                                });
-                            if printer_changed {
-                                self.repack_project();
-                            }
+                ui.add_space(6.0);
 
-                            let mode_label = match self.packing_mode {
-                                ColorPackingMode::MultiToolhead => "4-Toolhead Multi-Color (U1)",
-                                ColorPackingMode::SingleColorPerPlate => "1 Color / Plate",
-                                ColorPackingMode::CombinedSingleExtruder => "Combined (T1)",
-                            };
-                            egui::ComboBox::from_id_salt("banner_mode_combo")
-                                .selected_text(mode_label)
-                                .show_ui(ui, |ui| {
-                                    let mut changed = false;
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut self.packing_mode,
-                                            ColorPackingMode::MultiToolhead,
-                                            "4-Toolhead Multi-Color (U1)",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut self.packing_mode,
-                                            ColorPackingMode::SingleColorPerPlate,
-                                            "1 Color / Plate",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut self.packing_mode,
-                                            ColorPackingMode::CombinedSingleExtruder,
-                                            "Combined (T1)",
-                                        )
-                                        .changed();
-                                    if changed {
-                                        self.repack_project();
-                                    }
-                                });
-
-                            ui.separator();
-                            let open_label = if self.orca_found {
-                                "Open in Snapmaker Orca"
-                            } else {
-                                "Export & Open Slicer"
-                            };
-                            if primary_cta_button(ui, open_label).clicked() {
-                                self.export_3mf(true);
-                            }
-                            if ui.button("Download .3mf").clicked() {
-                                self.export_3mf(false);
-                            }
-                            if ui.button("STL .zip").clicked() {
-                                self.export_stl_bundle();
-                            }
-                            if let Some(sn) = self.current_set_num.clone() {
-                                if !sn.eq_ignore_ascii_case("EDU-001") {
-                                    if ui
-                                        .button("Build Instructions")
-                                        .on_hover_text("View official PDF instructions embedded in the app")
-                                        .clicked()
-                                    {
-                                        self.open_instructions_for(&sn);
-                                    }
+                // Full-width responsive Printer + Packing Mode + Primary Export Actions
+                let combo_max_w = (card_inner_w - 12.0).clamp(140.0, 215.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    let mut printer_changed = false;
+                    let selected_printer_name =
+                        self.printers[self.selected_printer_idx].display_name.clone();
+                    egui::ComboBox::from_id_salt("banner_printer_combo")
+                        .width(combo_max_w)
+                        .selected_text(selected_printer_name)
+                        .show_ui(ui, |ui| {
+                            for (i, p) in self.printers.iter().enumerate() {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.selected_printer_idx,
+                                        i,
+                                        &p.display_name,
+                                    )
+                                    .changed()
+                                {
+                                    printer_changed = true;
                                 }
                             }
                         });
-                    });
+                    if printer_changed {
+                        self.repack_project();
+                    }
+
+                    let mode_label = match self.packing_mode {
+                        ColorPackingMode::MultiToolhead => "4-Toolhead Multi-Color (U1)",
+                        ColorPackingMode::SingleColorPerPlate => "1 Color / Plate",
+                        ColorPackingMode::CombinedSingleExtruder => "Combined (T1)",
+                    };
+                    egui::ComboBox::from_id_salt("banner_mode_combo")
+                        .width(combo_max_w.min(195.0))
+                        .selected_text(mode_label)
+                        .show_ui(ui, |ui| {
+                            let mut changed = false;
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.packing_mode,
+                                    ColorPackingMode::MultiToolhead,
+                                    "4-Toolhead Multi-Color (U1)",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.packing_mode,
+                                    ColorPackingMode::SingleColorPerPlate,
+                                    "1 Color / Plate",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.packing_mode,
+                                    ColorPackingMode::CombinedSingleExtruder,
+                                    "Combined (T1)",
+                                )
+                                .changed();
+                            if changed {
+                                self.repack_project();
+                            }
+                        });
+
+                    let open_label = if self.orca_found {
+                        "Open in Snapmaker Orca"
+                    } else {
+                        "Export & Open Slicer"
+                    };
+                    if primary_cta_button(ui, open_label).clicked() {
+                        self.export_3mf(true);
+                    }
+                    if ui.button("Download .3mf").clicked() {
+                        self.export_3mf(false);
+                    }
+                    if ui.button("STL .zip").clicked() {
+                        self.export_stl_bundle();
+                    }
+                    if let Some(sn) = self.current_set_num.clone() {
+                        if !sn.eq_ignore_ascii_case("EDU-001") {
+                            if ui
+                                .button("Build Instructions")
+                                .on_hover_text("View official PDF instructions embedded in the app")
+                                .clicked()
+                            {
+                                self.open_instructions_for(&sn);
+                            }
+                        }
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -2393,11 +2415,11 @@ impl eframe::App for BrickForgeApp {
                     );
                     if let Some(m) = &self.preview_fitted {
                         let d = m.dimensions();
-                        ui.separator();
+                        ui.label(egui::RichText::new("·").weak());
                         ui.label(format!("{:.2} x {:.2} x {:.2} mm", d.x, d.y, d.z));
                     }
                     if let Some(h) = &self.preview_health {
-                        ui.separator();
+                        ui.label(egui::RichText::new("·").weak());
                         let badge = if h.is_watertight {
                             format!("Watertight OK ({} tris)", h.triangle_count)
                         } else {

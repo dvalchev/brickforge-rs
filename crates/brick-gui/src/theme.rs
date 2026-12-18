@@ -254,13 +254,19 @@ pub fn stat_pill(ui: &mut egui::Ui, theme: StudioTheme, text: &str) {
             Color32::from_rgb(196, 206, 224),
         ),
     };
-    egui::Frame::none()
-        .fill(fill)
-        .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::symmetric(10.0, 3.5))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(12.5).color(text_col));
-        });
+    let font_id = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id, text_col);
+    let desired = Vec2::new(galley.size().x + 20.0, 24.0);
+    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::same(12.0), fill);
+    let text_pos = Pos2::new(
+        rect.left() + 10.0,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, text_col);
 }
 
 /// Elevated bordered clickable pill with a crisp vector dropdown arrow (no missing Unicode glyphs).

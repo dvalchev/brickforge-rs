@@ -28,6 +28,12 @@ All notable changes to **BrickForge-RS** are documented in this file.
   and tagged GitHub Release packaging.
 
 ### Fixed
+- **Responsive Central Pane & Stat Pill Wrapping**: Rewrote `stat_pill` to paint atomically
+  with a fixed `24 px` height (preventing vertical character-by-character wrapping inside
+  `horizontal_wrapped`), clamped `CentralPanel` and Set Hero Card widths, moved Printer/Packing
+  dropdowns and Export CTAs to a full-width wrapped row below the thumbnail, and replaced
+  vertical separators in the part info bar with `·` separators so narrow windows wrap cleanly
+  without clipping behind the Fit drawer.
 - **Snapmaker Orca `.3mf` Plate Alignment & Filament Colors**: Added Orca-compatible
   `Metadata/project_settings.config`, `compute_colum_count` multi-plate grid layout, and
   project-wide filament color palette (up to 64 colors) so plates align and filament colors
