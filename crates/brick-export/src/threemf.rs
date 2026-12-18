@@ -40,6 +40,7 @@ pub fn export_snapmaker_u1_3mf(project: &PackedProject, path: &Path) -> Result<(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021">
   <metadata name="Application">BrickForge-RS</metadata>
+  <metadata name="BambuStudio:3mfVersion">1</metadata>
   <metadata name="Title">"#,
     );
     model_xml.push_str(&xml_escape(&project.title));
@@ -81,10 +82,16 @@ pub fn export_snapmaker_u1_3mf(project: &PackedProject, path: &Path) -> Result<(
     let mut plates_xml = String::new();
     let mut instance_counters: Vec<usize> = vec![0; project.meshes.len()];
 
-    let plate_stride_x = project.printer.bed_width_mm + 40.0;
+    // OrcaSlicer / Snapmaker Orca lays out multi-plate grids in 4 columns per row
+    // with 1.2x bed stride (+X across columns, -Y down rows).
+    let plate_stride_x = project.printer.bed_width_mm * 1.2;
+    let plate_stride_y = project.printer.bed_depth_mm * 1.2;
 
     for (p_idx, plate) in project.plates.iter().enumerate() {
-        let x_offset = p_idx as f32 * plate_stride_x;
+        let col = (p_idx % 4) as f32;
+        let row = (p_idx / 4) as f32;
+        let x_offset = col * plate_stride_x;
+        let y_offset = -row * plate_stride_y;
         plates_xml.push_str("  <plate>\n");
         plates_xml.push_str(&format!(
             "    <metadata key=\"plater_id\" value=\"{}\"/>\n",
@@ -103,7 +110,7 @@ pub fn export_snapmaker_u1_3mf(project: &PackedProject, path: &Path) -> Result<(
             instance_counters[inst.mesh_index] += 1;
 
             let tx = inst.x_mm + x_offset;
-            let ty = inst.y_mm;
+            let ty = inst.y_mm + y_offset;
             let tz = 0.0_f32;
             let transform = if inst.rotated_90 {
                 // 90 deg rotation around Z: [0 1 0, -1 0 0, 0 0 1, tx ty tz]

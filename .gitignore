@@ -1,9 +1,9 @@
 # Rust build artifacts & portable toolchain
-/target
-/.toolchain
+target/
+.toolchain/
 
 # Local runtime data, synced catalogs, LDraw zips, and exports
-/data
+data/
 *.3mf
 *.stl
 *.zip

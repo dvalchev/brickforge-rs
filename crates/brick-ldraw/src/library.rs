@@ -54,8 +54,11 @@ impl LDrawLibrary {
                         }
                     }
 
-                    // Pass 2: Standard parts, subparts, and primitives (without overwriting p/48/ hi-res)
+                    // Pass 2: Standard parts, subparts, and primitives (SKIP p/8/ low-poly 8-sided!)
                     for (lower, exact) in entries {
+                        if lower.contains("/p/8/") || lower.starts_with("p/8/") {
+                            continue;
+                        }
                         for prefix in [
                             "ldraw/parts/",
                             "ldraw/p/",
@@ -103,17 +106,28 @@ impl LDrawLibrary {
         } else {
             format!("{}.dat", normalized)
         };
+        // Upgrade explicit 8-sided low-poly primitive references (`8/4-4cyli.dat`) to 48-sided hi-res
+        let lookup_key = if let Some(rest) = with_ext.strip_prefix("8/") {
+            let hi = format!("48/{}", rest);
+            if self.zip_index.contains_key(&hi) {
+                hi
+            } else {
+                rest.to_string()
+            }
+        } else {
+            with_ext.clone()
+        };
 
-        if let Some(cached) = self.cache.get(&with_ext) {
+        if let Some(cached) = self.cache.get(&lookup_key) {
             return Some(cached.clone());
         }
 
         // 1. O(1) indexed lookup inside complete.zip
         if let Some(entry_name) = self
             .zip_index
-            .get(&with_ext)
+            .get(&lookup_key)
             .or_else(|| {
-                with_ext
+                lookup_key
                     .rsplit('/')
                     .next()
                     .and_then(|b| self.zip_index.get(b))
@@ -124,7 +138,7 @@ impl LDrawLibrary {
                 if let Ok(mut entry) = archive.by_name(&entry_name) {
                     let mut text = String::new();
                     if entry.read_to_string(&mut text).is_ok() {
-                        self.cache.insert(with_ext, text.clone());
+                        self.cache.insert(lookup_key, text.clone());
                         return Some(text);
                     }
                 }

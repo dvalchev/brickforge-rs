@@ -1,7 +1,7 @@
 mod calibration_wizard;
 mod viewport;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
@@ -70,6 +70,7 @@ struct BrickForgeApp {
     selected_picker_color_idx: usize,
     picker_qty: u32,
     missing_pieces_mode: bool,
+    collapsed_trays: HashSet<i32>,
 
     project_title: String,
     queue: Vec<ProjectItem>,
@@ -143,6 +144,7 @@ impl BrickForgeApp {
             selected_picker_color_idx: 0,
             picker_qty: 1,
             missing_pieces_mode: false,
+            collapsed_trays: HashSet::new(),
             project_title: "EDU-001 — Snapmaker U1 4-Color Starter Kit".into(),
             queue: Vec::new(),
             selected_queue_idx: None,
@@ -809,32 +811,40 @@ impl eframe::App for BrickForgeApp {
                     ui.separator();
                     let mut changed = false;
 
-                    // Print Scale (- 100% +)
+                    // Print Scale (- 100% +) — triggers live plate repack!
+                    let mut repack_needed = false;
                     ui.horizontal(|ui| {
                         ui.strong("Print scale:");
                         if ui.button("-").clicked() {
                             self.fit_profile.print_scale_percent =
                                 (self.fit_profile.print_scale_percent - 25.0).max(50.0);
                             changed = true;
+                            repack_needed = true;
                         }
                         ui.label(format!("{:.0}%", self.fit_profile.print_scale_percent));
                         if ui.button("+").clicked() {
                             self.fit_profile.print_scale_percent =
                                 (self.fit_profile.print_scale_percent + 25.0).min(1000.0);
                             changed = true;
+                            repack_needed = true;
                         }
                         if self.fit_profile.print_scale_percent != 100.0 && ui.button("100%").clicked() {
                             self.fit_profile.print_scale_percent = 100.0;
                             changed = true;
+                            repack_needed = true;
                         }
                     });
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.fit_profile.print_scale_percent, 50.0..=1000.0)
-                                .show_value(false)
-                                .step_by(5.0),
-                        )
-                        .changed();
+                    let scale_slider = ui.add(
+                        egui::Slider::new(&mut self.fit_profile.print_scale_percent, 50.0..=1000.0)
+                            .show_value(false)
+                            .step_by(5.0),
+                    );
+                    if scale_slider.changed() {
+                        changed = true;
+                    }
+                    if scale_slider.drag_stopped() || scale_slider.lost_focus() {
+                        repack_needed = true;
+                    }
 
                     ui.separator();
                     ui.checkbox(&mut self.show_manual_fit, "Adjust by hand (13 zones)");
@@ -913,6 +923,9 @@ impl eframe::App for BrickForgeApp {
                     if changed {
                         self.fit_dirty = true;
                     }
+                    if repack_needed {
+                        self.repack_project();
+                    }
                 });
             });
 
@@ -943,6 +956,14 @@ impl eframe::App for BrickForgeApp {
                             if ui.button("Export Parts List").clicked() {
                                 self.export_parts_list_csv();
                             }
+                            if ui.button("Collapse All").clicked() {
+                                for item in &self.queue {
+                                    self.collapsed_trays.insert(item.color.id);
+                                }
+                            }
+                            if ui.button("Expand All").clicked() {
+                                self.collapsed_trays.clear();
+                            }
                         });
                         ui.separator();
 
@@ -958,7 +979,7 @@ impl eframe::App for BrickForgeApp {
                         let mut clicked_idx = None;
                         let mut changed = false;
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for ((color_name, _color_id), indices) in trays {
+                            for ((color_name, color_id), indices) in trays {
                                 let sample_color = self.queue[indices[0]].color.clone();
                                 let [r, g, b] = sample_color.rgb_f32();
                                 let accent = egui::Color32::from_rgb(
@@ -970,11 +991,35 @@ impl eframe::App for BrickForgeApp {
                                     indices.iter().map(|&i| self.queue[i].quantity).sum();
                                 let mut tray_enabled =
                                     indices.iter().any(|&i| self.queue[i].enabled);
+                                let is_collapsed = self.collapsed_trays.contains(&color_id);
 
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.colored_label(accent, "▌");
-                                        ui.strong(format!("{color_name} · {total_qty} pcs"));
+                                        let toggle_lbl = if is_collapsed { "[+]" } else { "[-]" };
+                                        if ui.small_button(toggle_lbl).clicked() {
+                                            if is_collapsed {
+                                                self.collapsed_trays.remove(&color_id);
+                                            } else {
+                                                self.collapsed_trays.insert(color_id);
+                                            }
+                                        }
+                                        ui.colored_label(accent, "■");
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                egui::RichText::new(format!(
+                                                    "{color_name} · {total_qty} pcs"
+                                                ))
+                                                .strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            if is_collapsed {
+                                                self.collapsed_trays.remove(&color_id);
+                                            } else {
+                                                self.collapsed_trays.insert(color_id);
+                                            }
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -991,38 +1036,40 @@ impl eframe::App for BrickForgeApp {
                                         );
                                     });
 
-                                    for &i in &indices {
-                                        let item = &mut self.queue[i];
-                                        ui.horizontal(|ui| {
-                                            if ui.checkbox(&mut item.enabled, "").changed() {
-                                                changed = true;
-                                            }
-                                            let selected = self.selected_queue_idx == Some(i);
-                                            let label = format!(
-                                                "{} {}{}",
-                                                item.part_num,
-                                                item.part_name,
-                                                if item.has_geometry { "" } else { " (no 3D)" }
-                                            );
-                                            if ui.selectable_label(selected, label).clicked() {
-                                                clicked_idx = Some(i);
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut item.quantity)
-                                                                .prefix("×")
-                                                                .range(0..=9999),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        changed = true;
-                                                    }
-                                                },
-                                            );
-                                        });
+                                    if !is_collapsed {
+                                        for &i in &indices {
+                                            let item = &mut self.queue[i];
+                                            ui.horizontal(|ui| {
+                                                if ui.checkbox(&mut item.enabled, "").changed() {
+                                                    changed = true;
+                                                }
+                                                let selected = self.selected_queue_idx == Some(i);
+                                                let label = format!(
+                                                    "{} {}{}",
+                                                    item.part_num,
+                                                    item.part_name,
+                                                    if item.has_geometry { "" } else { " (no 3D)" }
+                                                );
+                                                if ui.selectable_label(selected, label).clicked() {
+                                                    clicked_idx = Some(i);
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut item.quantity)
+                                                                    .prefix("x")
+                                                                    .range(0..=9999),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
                                     }
                                 });
                                 ui.add_space(4.0);
