@@ -1,0 +1,22 @@
+[package]
+name = "brick-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "brickforge-gui"
+path = "src/main.rs"
+
+[dependencies]
+brick-core = { path = "../brick-core" }
+brick-catalog = { path = "../brick-catalog" }
+brick-ldraw = { path = "../brick-ldraw" }
+brick-fit = { path = "../brick-fit" }
+brick-pack = { path = "../brick-pack" }
+brick-export = { path = "../brick-export" }
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+glam.workspace = true
+rfd.workspace = true

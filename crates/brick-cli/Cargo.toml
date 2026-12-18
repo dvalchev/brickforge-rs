@@ -1,0 +1,19 @@
+[package]
+name = "brick-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "brickforge"
+path = "src/main.rs"
+
+[dependencies]
+brick-core = { path = "../brick-core" }
+brick-catalog = { path = "../brick-catalog" }
+brick-ldraw = { path = "../brick-ldraw" }
+brick-fit = { path = "../brick-fit" }
+brick-pack = { path = "../brick-pack" }
+brick-export = { path = "../brick-export" }
+anyhow.workspace = true
+clap.workspace = true

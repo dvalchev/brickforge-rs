@@ -1,0 +1,12 @@
+[package]
+name = "brick-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+brick-core = { path = "../brick-core" }
+brick-pack = { path = "../brick-pack" }
+anyhow.workspace = true
+glam.workspace = true
+zip.workspace = true

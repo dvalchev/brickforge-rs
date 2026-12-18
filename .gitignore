@@ -1,0 +1,22 @@
+# Rust build artifacts & portable toolchain
+/target
+/.toolchain
+
+# Local runtime data, synced catalogs, LDraw zips, and exports
+/data
+*.3mf
+*.stl
+*.zip
+*.part
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Secrets & OS junk
+.env
+.DS_Store
+Thumbs.db
