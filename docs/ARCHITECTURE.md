@@ -75,3 +75,5 @@ brickforge-rs/
   instruction PDFs and renders pages lazily via Windows `Windows.Data.Pdf` (24-page LRU cache)
   in a continuous-scroll viewer, with a native OS multi-monitor pop-out viewport
   (`ctx.show_viewport_immediate`).
+- **Planned (`TODO`)**: Add **3Dconnexion SpaceMouse (3D mouse)** 6-DOF navigation support for
+  the 3D viewport (`viewport.rs`).

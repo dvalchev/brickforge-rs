@@ -95,6 +95,11 @@ cargo build --release -p brick-cli -p brick-gui
 > `libxcb-render0-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libgtk-3-dev`,
 > `pkg-config`, `libssl-dev`.
 
+## Roadmap / TODO
+
+- [ ] **3Dconnexion 3D Mouse (SpaceMouse) Support**: Add 6-DOF SpaceMouse input for smooth
+  orbiting, panning, and zooming in the 3D viewport.
+
 ## Documentation
 
 - [Architecture & Technical Design](docs/ARCHITECTURE.md)

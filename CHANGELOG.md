@@ -2,9 +2,13 @@
 
 All notable changes to **BrickForge-RS** are documented in this file.
 
-## [Unreleased]
+## [0.1.0] — 2026-12-18
 
 ### Added
+- **8-Crate Pure-Rust Workspace**: `brick-core`, `brick-catalog`, `brick-ldraw`, `brick-fit`,
+  `brick-pack`, `brick-export`, `brick-cli`, and `brick-gui` with portable Windows Rust
+  toolchain support, Rebrickable FTS5 catalog, LDraw `p/48/` high-res primitives, 13-zone
+  clutch-fit engine, Snapmaker U1 4-toolhead packer, and native Z-buffered 3D studio.
 - **Collapsible Fit & Scale Drawer & Persistence**: Moved the Fit panel out of the permanent
   left sidebar into a collapsible right-side drawer toggled by the clickable `Fit & Scale` pill
   in the Set Hero Banner. All Fit options (drawer state, collapsed-by-default `Adjust by hand`,
@@ -43,9 +47,3 @@ All notable changes to **BrickForge-RS** are documented in this file.
   (0 open / 0 non-manifold edges on `11203`, `3023`, `3660`).
 - **LDraw Calibration Zone Tagging**: Mapped `stud3`/`stud4` → `UndersideTube`, `axl2hole` →
   `TechnicAxleHole`, and `confric4` → `TechnicPin`.
-
-## [0.1.0] — Initial Workspace
-- 8-crate Rust workspace (`brick-core`, `brick-catalog`, `brick-ldraw`, `brick-fit`,
-  `brick-pack`, `brick-export`, `brick-cli`, `brick-gui`) with portable Windows Rust toolchain,
-  Rebrickable FTS5 catalog, LDraw `p/48/` support, 13-zone clutch-fit engine, Snapmaker U1
-  4-toolhead packer, and native Z-buffered 3D studio.
