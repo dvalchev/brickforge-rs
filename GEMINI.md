@@ -58,8 +58,15 @@ brickforge-rs/
 3. **Fit Compensation**: Use exact miter-angle plane offsetting (`brick-fit/src/offset.rs`)
    for 90° brick corners and restrict stud/wall/pin offsets to horizontal XY so brick
    heights remain exact.
-4. **Git Hygiene**: Keep `target/`, `.toolchain/`, `data/`, and exported `.3mf`/`.stl`/`.zip`
-   files gitignored. Branch `main` tracks `https://github.com/dvalchev/brickforge-rs.git`.
+4. **Git Hygiene & Iteration Workflow**:
+   - Keep `target/`, `.toolchain/`, `data/`, and exported `.3mf`/`.stl`/`.zip`
+     files gitignored. Branch `main` tracks `https://github.com/dvalchev/brickforge-rs.git`.
+   - **Commit after every verified iteration**: Once tests (`cargo test --workspace`) and
+     release builds pass for an iteration, create a clear conventional git commit
+     (`feat:`, `fix:`, `docs:`, `ci:`, `refactor:`).
+   - **Maintain documentation**: Keep `README.md`, `CHANGELOG.md`, and
+     `docs/ARCHITECTURE.md` up to date whenever user-facing features, UI workflows,
+     CLI commands, or architectural details change.
 
 ## Verification Commands
 
